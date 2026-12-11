@@ -50,12 +50,17 @@ A TypeScript symbol query filled a 450-token budget with test references. The im
 
 ## Remaining work
 
-- Run the macOS and Linux CI jobs. Verify the VS Code and Cursor UI flows and in-session Codex tool calls on real worktrees. The Windows stdio subprocess test exercises both protocol versions.
+- Verify the VS Code and Cursor UI flows and in-session Codex tool calls on real worktrees. The stdio subprocess test exercises both protocol versions.
 - Profile large repositories, improve full-reconciliation behavior, and add failure, overflow, and multi-process stress tests.
 - Expand grammar and dependency resolver coverage and evaluate optional offline embeddings. Current semantic search uses concept expansion and repository term associations.
 - Improve source ranking for exact symbol queries so a tight context budget can include the definition alongside tests and references. Cover the case with a self-contained TypeScript fixture.
 - Extend the credential test corpus and ignore policy verification. Redaction is heuristic. Keep project-specific sensitive paths in `.repomindignore` before indexing.
 - Refine multiline credential detection so the source file containing the detector can be indexed.
+
+## Release packaging
+
+- The first GitHub CI run passed on Windows, macOS, and Linux. [CI run](https://github.com/jagadeeshgajula/RepoMind/actions/runs/48759448616)
+- The manual release workflow builds Windows x64, macOS x64 and arm64, and Linux x64 and arm64 archives on native runners. It tests each extracted executable. Each package includes the project license and dependency notices. The publication step attaches the tested archives and SHA-256 checksums to the matching Git commit.
 
 ## Installation and command report
 

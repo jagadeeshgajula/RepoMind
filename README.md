@@ -4,7 +4,17 @@ RepoMind gives coding agents a local index of your repository. You can ask where
 
 While the MCP server is running, it follows edits, branch switches, and pulls in the worktree. It runs on your machine, stores its data in SQLite, and needs no API key.
 
-## Try it
+## Install
+
+Download the archive for your computer from [GitHub Releases](https://github.com/jagadeeshgajula/RepoMind/releases/latest). Windows uses a ZIP file. macOS and Linux use a `.tar.gz` file. Choose `arm64` for an Apple Silicon Mac or an ARM Linux machine, and `x64` for Intel or AMD.
+
+Extract the archive and move `repomind` (`repomind.exe` on Windows) to a folder on your PATH. You can also run it by its full path. Keep the executable where you put it after running `repomind setup` because the generated configuration points to that location.
+
+```sh
+repomind --version
+```
+
+## Build from source
 
 Install [Rust](https://rust-lang.org/tools/install/) 1.88 or newer and a native C toolchain for your system.
 
@@ -19,6 +29,8 @@ cargo install --path . --locked
 ```
 
 If your shell cannot find `repomind`, open a new terminal or add Cargo's `bin` directory to your PATH. By default it is `%USERPROFILE%\.cargo\bin` on Windows and `$HOME/.cargo/bin` on macOS and Linux.
+
+## Try it
 
 Try it on the RepoMind checkout before connecting a client.
 
@@ -58,7 +70,7 @@ RepoMind follows `.gitignore` and skips common credential files. List any other 
 
 ## Development
 
-The CLI and MCP transport have been tested on Windows. The [CI workflow](.github/workflows/ci.yml) covers Windows, macOS, and Linux. See [development status](DEVELOPMENT_STATUS.md) for completed checks and known limits.
+The [CI workflow](.github/workflows/ci.yml) checks formatting, runs Clippy, and tests the CLI and MCP transport on Windows, macOS, and Linux. See [development status](DEVELOPMENT_STATUS.md) for completed checks and known limits.
 
 The [contribution guide](CONTRIBUTING.md) has a few places to start, including testing RepoMind on your own project.
 
