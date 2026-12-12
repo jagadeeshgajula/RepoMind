@@ -377,10 +377,11 @@ impl Engine {
         let mut importers: HashMap<String, BTreeSet<String>> = HashMap::new();
         for (source, edge) in store::all_edges(&snapshot)? {
             for candidates in syntax::targets(&source, &edge.kind, &edge.target) {
-                if !candidates.is_empty()
+                if candidates.iter().any(|candidate| filter.matches(candidate))
                     && fresh(&source)?
                     && let Some(target) = resolve(candidates, &mut fresh)?
                     && target != source
+                    && filter.matches(&target)
                 {
                     importers.entry(target).or_default().insert(source.clone());
                 }

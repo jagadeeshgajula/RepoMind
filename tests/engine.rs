@@ -384,6 +384,31 @@ fn outline_ignores_imports_from_stale_sources() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn scoped_outline_ignores_unreadable_unrelated_importers() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let (mut index, root) = engine(temp.path())?;
+    fs::write(root.join("visible.ts"), "export function visible() {}\n")?;
+    fs::write(root.join("other.ts"), "export function other() {}\n")?;
+    let importer = root.join("importer.ts");
+    fs::write(&importer, "import { other } from './other';\n")?;
+    index.refresh()?;
+    fs::set_permissions(&importer, fs::Permissions::from_mode(0o000))?;
+    match fs::File::open(&importer) {
+        Ok(_) => return Ok(()),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+    }
+    assert!(index.refresh().is_err());
+    assert_eq!(index.status()?.dependencies, 1);
+
+    let outline = index.outline(&["visible.ts".into()], 1_000, Tokenizer::Utf8Bytes)?;
+    assert_eq!(outline.text, "visible.ts\n  function visible 1-1\n");
+    Ok(())
+}
+
 #[test]
 fn exact_symbol_queries_return_the_definition_before_test_references() -> Result<()> {
     let temp = tempfile::tempdir()?;
