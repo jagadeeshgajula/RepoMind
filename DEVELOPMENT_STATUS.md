@@ -64,7 +64,7 @@ A TypeScript symbol query filled a 450-token budget with test references. The im
 - Rust `use` groups, including multi-line groups, now resolve each member module. Previously, multi-line groups were dropped and grouped imports did not resolve.
 - The private key check now requires a PEM header such as `-----BEGIN RSA PRIVATE KEY-----`. `src/source.rs` is indexed again.
 - The schema moved to version 2. A test downgrades a database to version 1 and verifies that reopening migrates it, keeps notes, and reparses files.
-- On Linux x64 with Rust 1.100.0, `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` passed with 21 tests. A CLI run on this repository indexed 34 files, listed `src/engine.rs` and `src/lib.rs` as dependents of `src/store.rs`, and returned the outline, status, and filtered search.
+- On Linux x64 with Rust 1.100.0, `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` passed with 22 tests. A CLI run on this repository indexed 34 files, listed `src/engine.rs` and `src/lib.rs` as dependents of `src/store.rs`, and returned the outline, status, and filtered search.
 
 ## Release packaging
 

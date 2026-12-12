@@ -185,22 +185,38 @@ pub(crate) fn replace(
     Ok(())
 }
 
-pub(crate) fn chunks(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Chunk>> {
+/// Best-ranked chunks matching an FTS expression whose paths pass `keep`.
+/// A filtered query scans past excluded paths instead of spending its limit on them.
+pub(crate) fn chunks(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    keep: Option<&dyn Fn(&str) -> bool>,
+) -> Result<Vec<Chunk>> {
     let mut stmt = conn.prepare_cached(
         "SELECT c.path, c.first_line, c.last_line, c.body FROM search
          JOIN chunks c ON c.id = search.rowid
          WHERE search MATCH ?1 ORDER BY bm25(search, 2.0, 1.0), search.rowid LIMIT ?2",
     )?;
-    Ok(stmt
-        .query_map(params![query, limit], |row| {
-            Ok(Chunk {
-                path: row.get(0)?,
-                first_line: row.get(1)?,
-                last_line: row.get(2)?,
-                body: row.get(3)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+    let sql_limit = if keep.is_some() { -1 } else { limit as i64 };
+    let mut chunks = Vec::new();
+    for chunk in stmt.query_map(params![query, sql_limit], |row| {
+        Ok(Chunk {
+            path: row.get(0)?,
+            first_line: row.get(1)?,
+            last_line: row.get(2)?,
+            body: row.get(3)?,
+        })
+    })? {
+        let chunk = chunk?;
+        if keep.is_none_or(|keep| keep(&chunk.path)) {
+            chunks.push(chunk);
+            if chunks.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(chunks)
 }
 
 pub(crate) fn facts(conn: &Connection, path: &str) -> Result<FileFacts> {
@@ -337,6 +353,7 @@ pub(crate) fn status(conn: &Connection) -> Result<IndexStatus> {
 }
 
 /// Exact-case matches first, then case-insensitive, prefix, and substring matches.
+/// SQLite folds only ASCII case, so both sides are folded in SQL.
 pub(crate) fn symbols_named(
     conn: &Connection,
     name: &str,
@@ -344,7 +361,6 @@ pub(crate) fn symbols_named(
     limit: usize,
 ) -> Result<Vec<SymbolMatch>> {
     let escaped = name
-        .to_lowercase()
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
@@ -352,10 +368,10 @@ pub(crate) fn symbols_named(
         r"SELECT path, name, kind, first_line, last_line,
                 CASE WHEN name = ?1 THEN 0
                      WHEN lower(name) = lower(?1) THEN 1
-                     WHEN lower(name) LIKE ?2 || '%' ESCAPE '\' THEN 2
+                     WHEN lower(name) LIKE lower(?2) || '%' ESCAPE '\' THEN 2
                      ELSE 3 END AS rank
          FROM symbols
-         WHERE lower(name) LIKE '%' || ?2 || '%' ESCAPE '\' AND (?3 IS NULL OR kind = ?3)
+         WHERE lower(name) LIKE '%' || lower(?2) || '%' ESCAPE '\' AND (?3 IS NULL OR kind = ?3)
          ORDER BY rank, length(name), path, first_line LIMIT ?4",
     )?;
     Ok(stmt

@@ -256,7 +256,9 @@ impl Engine {
         context::validate_budget(budget)?;
         let filter = context::PathFilter::new(paths)?;
         let snapshot = self.conn.unchecked_transaction()?;
-        let ranked = context::retrieve(&snapshot, query, mode, filter.candidates())?;
+        let keep = |path: &str| filter.matches(path);
+        let keep: context::Keep<'_> = (!filter.is_empty()).then_some(&keep);
+        let ranked = context::retrieve(&snapshot, query, mode, keep)?;
         let mut verified = HashMap::new();
         let mut chunks = Vec::new();
         for chunk in ranked
@@ -287,7 +289,10 @@ impl Engine {
         }
         let mut facts = store::facts(&snapshot, path)?;
         for edge in &mut facts.dependencies {
-            for candidate in syntax::candidates(path, &edge.kind, &edge.target) {
+            for candidate in syntax::targets(path, &edge.kind, &edge.target)
+                .into_iter()
+                .flatten()
+            {
                 if is_fresh(&self.root, &snapshot, &candidate)? {
                     edge.resolved_path = Some(candidate);
                     break;

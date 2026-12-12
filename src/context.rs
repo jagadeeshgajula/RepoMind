@@ -111,17 +111,8 @@ impl PathFilter {
         })
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.prefixes.is_empty() && self.globs.is_none()
-    }
-
-    /// Filtered searches rank a deeper candidate pool before filtering.
-    pub(crate) fn candidates(&self) -> usize {
-        if self.is_empty() {
-            CANDIDATES
-        } else {
-            CANDIDATES * 8
-        }
     }
 
     pub(crate) fn matches(&self, path: &str) -> bool {
@@ -173,13 +164,17 @@ impl OutlineBuilder {
     /// Add a file header and its declarations, nested by line containment.
     pub(crate) fn add_file(&mut self, path: &str, symbols: &[Symbol]) {
         let mut block = vec![format!("{path}\n")];
-        let mut parents: Vec<usize> = Vec::new();
+        let mut parents: Vec<(usize, usize)> = Vec::new();
         for symbol in symbols {
-            while parents.last().is_some_and(|&last| last < symbol.last_line) {
+            let span = (symbol.first_line, symbol.last_line);
+            // A parent strictly encloses the declaration; equal spans are siblings.
+            while parents.last().is_some_and(|&(first, last)| {
+                !(first <= span.0 && span.1 <= last && (first, last) != span)
+            }) {
                 parents.pop();
             }
             let depth = parents.len();
-            parents.push(symbol.last_line);
+            parents.push(span);
             if depth < OUTLINE_DEPTH {
                 block.push(format!(
                     "{}{} {} {}-{}\n",
@@ -255,6 +250,7 @@ fn fts(
     conn: &Connection,
     terms: impl IntoIterator<Item = String>,
     limit: usize,
+    keep: Keep<'_>,
 ) -> Result<Vec<Chunk>> {
     // Only strings produced by words() or fixed dictionary entries enter FTS syntax.
     let expression = terms
@@ -266,7 +262,7 @@ fn fts(
     if expression.is_empty() {
         return Ok(Vec::new());
     }
-    store::chunks(conn, &expression, limit)
+    store::chunks(conn, &expression, limit, keep)
 }
 
 const CONCEPTS: &[&[&str]] = &[
@@ -343,7 +339,13 @@ fn query_features(query: &str, expand: bool) -> HashMap<String, f64> {
     features
 }
 
-fn semantic(conn: &Connection, query: &str, exact: &[Chunk], limit: usize) -> Result<Vec<Chunk>> {
+fn semantic(
+    conn: &Connection,
+    query: &str,
+    exact: &[Chunk],
+    limit: usize,
+    keep: Keep<'_>,
+) -> Result<Vec<Chunk>> {
     let mut features = query_features(query, true);
     // Learn associations from repeated terms in keyword hits in this worktree.
     let mut frequencies = HashMap::new();
@@ -373,6 +375,7 @@ fn semantic(conn: &Connection, query: &str, exact: &[Chunk], limit: usize) -> Re
         conn,
         expanded.into_iter().map(|(term, _)| term.clone()),
         limit,
+        keep,
     )?
     .into_iter()
     .enumerate()
@@ -405,19 +408,23 @@ fn definition_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) type Keep<'a> = Option<&'a dyn Fn(&str) -> bool>;
+
 pub(crate) fn retrieve(
     conn: &Connection,
     query: &str,
     mode: SearchMode,
-    limit: usize,
+    keep: Keep<'_>,
 ) -> Result<Vec<Chunk>> {
+    let limit = CANDIDATES;
     ensure!(
         !query.trim().is_empty() && query.len() <= MAX_QUERY_BYTES,
         "query must contain 1 to 1024 bytes"
     );
-    let ranked = rank(conn, query, mode, limit)?;
+    let ranked = rank(conn, query, mode, limit, keep)?;
     // Declarations named in the query lead, so a tight budget includes the definition.
-    let definitions = store::definitions(conn, &definition_terms(query), MAX_DEFINITION_TERMS)?;
+    let mut definitions = store::definitions(conn, &definition_terms(query), MAX_DEFINITION_TERMS)?;
+    definitions.retain(|chunk| keep.is_none_or(|keep| keep(&chunk.path)));
     if definitions.is_empty() {
         return Ok(ranked);
     }
@@ -430,17 +437,24 @@ pub(crate) fn retrieve(
         .collect())
 }
 
-fn rank(conn: &Connection, query: &str, mode: SearchMode, limit: usize) -> Result<Vec<Chunk>> {
+fn rank(
+    conn: &Connection,
+    query: &str,
+    mode: SearchMode,
+    limit: usize,
+    keep: Keep<'_>,
+) -> Result<Vec<Chunk>> {
     let mut seen = HashSet::new();
     let exact = fts(
         conn,
         words(query).filter(|term| seen.insert(term.clone())),
         limit,
+        keep,
     )?;
     if matches!(mode, SearchMode::Keyword) {
         return Ok(exact);
     }
-    let semantic = semantic(conn, query, &exact, limit)?;
+    let semantic = semantic(conn, query, &exact, limit, keep)?;
     if matches!(mode, SearchMode::Semantic) {
         return Ok(semantic);
     }

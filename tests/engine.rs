@@ -509,3 +509,67 @@ fn private_key_detection_ignores_source_that_mentions_the_header_prefix() -> Res
     assert!(index.facts("notes.txt")?.is_none());
     Ok(())
 }
+
+#[test]
+fn review_regressions_for_navigation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut index, root) = engine(temp.path())?;
+    fs::create_dir_all(root.join("src/net"))?;
+    fs::create_dir_all(root.join("vendor"))?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "mod config;\nmod net;\nuse crate::{config::Config, net::{self, http}};\nstruct A; struct B; struct C;\n",
+    )?;
+    fs::write(
+        root.join("src/config.rs"),
+        "pub struct Config;\npub struct État;\n",
+    )?;
+    fs::write(root.join("src/net/mod.rs"), "pub mod http;\n")?;
+    fs::write(root.join("src/net/http.rs"), "pub fn get() {}\n")?;
+    for number in 0..400 {
+        fs::write(
+            root.join(format!("vendor/file{number}.txt")),
+            "shared marker shared marker shared marker\n",
+        )?;
+    }
+    fs::write(
+        root.join("src/notes.txt"),
+        "a long line before the shared marker\n",
+    )?;
+    index.refresh()?;
+
+    let scoped = index.search_in(
+        "shared marker",
+        SearchMode::Hybrid,
+        2_000,
+        Tokenizer::O200k,
+        &["src".into()],
+    )?;
+    assert_eq!(scoped.citations[0].path, "src/notes.txt");
+
+    assert_eq!(index.symbols("État", None, 5)?[0].name, "État");
+
+    let facts = index.facts("src/lib.rs")?.unwrap();
+    let grouped = facts
+        .dependencies
+        .iter()
+        .find(|edge| edge.kind == "rust_use")
+        .unwrap();
+    assert_eq!(grouped.resolved_path.as_deref(), Some("src/config.rs"));
+    let dependents = index.dependents("src/net/http.rs")?.unwrap();
+    assert!(
+        dependents
+            .iter()
+            .any(|edge| edge.path == "src/lib.rs" && edge.line == 3)
+    );
+
+    let outline = index.outline(&["src/lib.rs".into()], 2_000, Tokenizer::O200k)?;
+    for name in ["A", "B", "C"] {
+        assert!(
+            outline.text.contains(&format!("  struct {name} 4-4\n")),
+            "{}",
+            outline.text
+        );
+    }
+    Ok(())
+}

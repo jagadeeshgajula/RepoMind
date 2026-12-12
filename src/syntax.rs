@@ -284,13 +284,13 @@ pub(crate) fn targets(path: &str, kind: &str, target: &str) -> Vec<Vec<String>> 
             .into_iter()
             .map(str::trim)
             .filter(|item| !item.is_empty())
-            .map(|item| {
+            .flat_map(|item| {
                 let full = if item == "self" {
                     prefix.trim_end_matches(':').to_owned()
                 } else {
                     format!("{prefix}{item}")
                 };
-                candidates(path, kind, &full)
+                targets(path, kind, &full)
             })
             .filter(|paths| !paths.is_empty())
             .collect();
