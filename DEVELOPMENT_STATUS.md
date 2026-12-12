@@ -71,6 +71,12 @@ A TypeScript symbol query filled a 450-token budget with test references. The im
 - The first GitHub CI run passed on Windows, macOS, and Linux. [CI run](https://github.com/jagadeeshgajula/RepoMind/actions/runs/48759448616)
 - The manual release workflow builds Windows x64, macOS x64 and arm64, and Linux x64 and arm64 archives on native runners. It tests each extracted executable. Each package includes the project license and dependency notices. The publication step attaches the tested archives and SHA-256 checksums to the matching Git commit.
 
+## Navigation bug fixes
+
+- Scoped search now applies the path filter before limiting definition matches, and symbol lookup counts only current matches toward its limit.
+- Reverse dependencies skip stale resolution candidates, and outlines rank files using only current importers and targets.
+- On Linux x64 with Rust 1.100.0, `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` passed (26 tests). The four new cases failed on the original engine and passed with the fixes. Windows and macOS verification remains for CI.
+
 ## Installation and command report
 
 Installed the official Rust stable `x86_64-pc-windows-gnu` toolchain, version 1.100.1. The rustup default profile installed Cargo 1.100.1, rustfmt, Clippy, standard libraries, and local Rust documentation. The installer used `--no-modify-path`. No permanent PATH update was made.

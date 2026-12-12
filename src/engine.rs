@@ -289,15 +289,12 @@ impl Engine {
         }
         let mut facts = store::facts(&snapshot, path)?;
         for edge in &mut facts.dependencies {
-            for candidate in syntax::targets(path, &edge.kind, &edge.target)
-                .into_iter()
-                .flatten()
-            {
-                if is_fresh(&self.root, &snapshot, &candidate)? {
-                    edge.resolved_path = Some(candidate);
-                    break;
-                }
-            }
+            edge.resolved_path = resolve(
+                syntax::targets(path, &edge.kind, &edge.target)
+                    .into_iter()
+                    .flatten(),
+                &mut |candidate| is_fresh(&self.root, &snapshot, candidate),
+            )?;
         }
         snapshot.commit()?;
         Ok(Some(facts))
@@ -322,23 +319,9 @@ impl Engine {
         );
         let snapshot = self.conn.unchecked_transaction()?;
         let mut verified = HashMap::new();
-        let mut matches = Vec::new();
-        for candidate in store::symbols_named(&snapshot, name.trim(), kind, limit * 4)? {
-            let fresh = match verified.get(&candidate.path) {
-                Some(&fresh) => fresh,
-                None => {
-                    let fresh = is_fresh(&self.root, &snapshot, &candidate.path)?;
-                    verified.insert(candidate.path.clone(), fresh);
-                    fresh
-                }
-            };
-            if fresh {
-                matches.push(candidate);
-                if matches.len() == limit {
-                    break;
-                }
-            }
-        }
+        let matches = store::symbols_named(&snapshot, name.trim(), kind, limit, |candidate| {
+            is_fresh_cached(&self.root, &snapshot, &mut verified, candidate)
+        })?;
         snapshot.commit()?;
         Ok(matches)
     }
@@ -350,30 +333,27 @@ impl Engine {
         if !is_fresh(&self.root, &snapshot, path)? {
             return Ok(None);
         }
-        let indexed = store::file_paths(&snapshot)?
-            .into_iter()
-            .collect::<BTreeSet<_>>();
-        let mut verified = HashMap::new();
+        let mut verified = HashMap::from([(path.to_owned(), true)]);
+        let mut fresh =
+            |candidate: &str| is_fresh_cached(&self.root, &snapshot, &mut verified, candidate);
         let mut dependents = Vec::new();
         for (source, edge) in store::all_edges(&snapshot)? {
-            if !resolve(&indexed, &source, &edge).contains(path) {
+            if source == path {
                 continue;
             }
-            let fresh = match verified.get(&source) {
-                Some(&fresh) => fresh,
-                None => {
-                    let fresh = is_fresh(&self.root, &snapshot, &source)?;
-                    verified.insert(source.clone(), fresh);
-                    fresh
+            for candidates in syntax::targets(&source, &edge.kind, &edge.target) {
+                if candidates.iter().any(|candidate| candidate == path)
+                    && fresh(&source)?
+                    && resolve(candidates, &mut fresh)?.as_deref() == Some(path)
+                {
+                    dependents.push(Dependent {
+                        path: source,
+                        line: edge.line,
+                        target: edge.target,
+                        kind: edge.kind,
+                    });
+                    break;
                 }
-            };
-            if fresh {
-                dependents.push(Dependent {
-                    path: source,
-                    line: edge.line,
-                    target: edge.target,
-                    kind: edge.kind,
-                });
             }
         }
         snapshot.commit()?;
@@ -391,13 +371,20 @@ impl Engine {
         context::validate_budget(budget)?;
         let filter = context::PathFilter::new(paths)?;
         let snapshot = self.conn.unchecked_transaction()?;
-        let indexed = store::file_paths(&snapshot)?
-            .into_iter()
-            .collect::<BTreeSet<_>>();
+        let mut verified = HashMap::new();
+        let mut fresh =
+            |candidate: &str| is_fresh_cached(&self.root, &snapshot, &mut verified, candidate);
         let mut importers: HashMap<String, BTreeSet<String>> = HashMap::new();
         for (source, edge) in store::all_edges(&snapshot)? {
-            for target in resolve(&indexed, &source, &edge) {
-                importers.entry(target).or_default().insert(source.clone());
+            for candidates in syntax::targets(&source, &edge.kind, &edge.target) {
+                if candidates.iter().any(|candidate| filter.matches(candidate))
+                    && fresh(&source)?
+                    && let Some(target) = resolve(candidates, &mut fresh)?
+                    && target != source
+                    && filter.matches(&target)
+                {
+                    importers.entry(target).or_default().insert(source.clone());
+                }
             }
         }
         let mut files: Vec<(String, Vec<Symbol>)> = Vec::new();
@@ -419,7 +406,7 @@ impl Engine {
             if outline.is_full() {
                 break;
             }
-            if is_fresh(&self.root, &snapshot, &path)? {
+            if fresh(&path)? {
                 outline.add_file(&path, &symbols);
             }
         }
@@ -553,13 +540,30 @@ fn file_identity(path: &Path, metadata: &fs::Metadata) -> Result<String> {
     ))
 }
 
-/// Indexed files an edge imports, excluding the importing file.
-fn resolve(indexed: &BTreeSet<String>, source: &str, edge: &Edge) -> BTreeSet<String> {
-    syntax::targets(source, &edge.kind, &edge.target)
-        .into_iter()
-        .filter_map(|paths| paths.into_iter().find(|path| indexed.contains(path)))
-        .filter(|path| path != source)
-        .collect()
+fn resolve(
+    candidates: impl IntoIterator<Item = String>,
+    fresh: &mut impl FnMut(&str) -> Result<bool>,
+) -> Result<Option<String>> {
+    for candidate in candidates {
+        if fresh(&candidate)? {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+fn is_fresh_cached(
+    root: &Path,
+    conn: &Connection,
+    verified: &mut HashMap<String, bool>,
+    key: &str,
+) -> Result<bool> {
+    if let Some(&fresh) = verified.get(key) {
+        return Ok(fresh);
+    }
+    let fresh = is_fresh(root, conn, key)?;
+    verified.insert(key.to_owned(), fresh);
+    Ok(fresh)
 }
 
 fn is_fresh(root: &Path, conn: &Connection, key: &str) -> Result<bool> {
