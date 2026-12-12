@@ -128,7 +128,10 @@ fn collect_dependencies(node: Node<'_>, text: &str, language: Language, facts: &
     match (language, node.kind()) {
         (Language::Rust, "use_declaration") => {
             if let Some(target) = field(node, "argument", text) {
-                add("rust_use", target);
+                add(
+                    "rust_use",
+                    &target.split_whitespace().collect::<Vec<_>>().join(" "),
+                );
             }
         }
         (Language::Rust, "mod_item") if node.child_by_field_name("body").is_none() => {
@@ -268,6 +271,49 @@ pub(crate) fn candidates(path: &str, kind: &str, target: &str) -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+/// Candidate lists for each module an edge names; a Rust use group names several.
+pub(crate) fn targets(path: &str, kind: &str, target: &str) -> Vec<Vec<String>> {
+    if kind == "rust_use"
+        && let Some((prefix, group)) = target.split_once('{')
+    {
+        let group = group.trim_end();
+        let group = group.strip_suffix('}').unwrap_or(group);
+        return split_group(group)
+            .into_iter()
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .flat_map(|item| {
+                let full = if item == "self" {
+                    prefix.trim_end_matches(':').to_owned()
+                } else {
+                    format!("{prefix}{item}")
+                };
+                targets(path, kind, &full)
+            })
+            .filter(|paths| !paths.is_empty())
+            .collect();
+    }
+    vec![candidates(path, kind, target)]
+}
+
+fn split_group(group: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let (mut depth, mut start) = (0usize, 0);
+    for (index, ch) in group.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                items.push(&group[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&group[start..]);
+    items
 }
 
 fn rust_paths(base: &str, target: &str) -> Vec<String> {

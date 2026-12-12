@@ -11,7 +11,7 @@
 
 - Verify Linux and macOS builds and filesystem watching, including case-only renames and external Git paths. Smoke-test all four MCP hosts.
 - Measure cold start, retrieval latency, memory use, and event convergence on large monorepos. Profile Git-triggered and recovery scans, then reduce scan scope where reliable.
-- Add cancellable background indexing, structured index health and progress, and recovery tests for overflow, interrupted transactions, and concurrent processes.
-- Broaden the secret test corpus and detection patterns. Add explicit note deletion and retention controls.
-- Expand module resolution and grammar coverage. Add reverse dependency queries and symbol-aware ranking.
+- Add cancellable background indexing, indexing progress, and recovery tests for overflow, interrupted transactions, and concurrent processes.
+- Broaden the secret test corpus and detection patterns. Add note retention controls.
+- Expand module resolution and grammar coverage. Resolve references to symbols as well as files.
 - Evaluate an optional offline embedding model alongside the current semantic ranking. Keep the default self-contained.

@@ -182,6 +182,11 @@ fn stdio_engine_round_trip() -> Result<()> {
         json!({"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"repomind_remember","arguments":{"kind":"decision","title":"Test note","body":"Stored decision"}}}),
         json!({"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"repomind_recall","arguments":{"kind":"decision"}}}),
         json!({"jsonrpc":"2.0","method":"tools/call","id":6,"params":{"name":"repomind_search","arguments":{"query":"fixture","budget":0}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"repomind_symbols","arguments":{"name":"fixture"}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":8,"params":{"name":"repomind_status","arguments":{}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":9,"params":{"name":"repomind_recall","arguments":{"query":"stored DECISION"}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":10,"params":{"name":"repomind_forget","arguments":{"id":1}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":11,"params":{"name":"repomind_recall","arguments":{}}}),
     ];
     for message in messages {
         writeln!(input, "{message}")?;
@@ -198,7 +203,7 @@ fn stdio_engine_round_trip() -> Result<()> {
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<serde_json::Result<Vec<_>>>()?;
-    assert_eq!(replies.len(), 10);
+    assert_eq!(replies.len(), 15);
     assert_eq!(
         replies[0]["result"]["supportedVersions"],
         json!(["2026-07-28"])
@@ -208,7 +213,7 @@ fn stdio_engine_round_trip() -> Result<()> {
         "repomind"
     );
     assert_eq!(replies[1]["result"]["resultType"], "complete");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 9);
     assert!(
         replies[2]["result"]["content"][0]["text"]
             .as_str()
@@ -218,7 +223,7 @@ fn stdio_engine_round_trip() -> Result<()> {
     assert_eq!(replies[3]["error"]["code"], -32022);
     let replies = &replies[4..];
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 9);
     assert!(
         replies[2]["result"]["content"][0]["text"]
             .as_str()
@@ -232,5 +237,18 @@ fn stdio_engine_round_trip() -> Result<()> {
             .contains("Stored decision")
     );
     assert_eq!(replies[5]["result"]["isError"], true);
+    let text = |index: usize| -> Result<Value> {
+        Ok(serde_json::from_str(
+            replies[index]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )?)
+    };
+    assert_eq!(text(6)?["symbols"][0]["path"], "source.rs");
+    assert_eq!(text(7)?["files"], 1);
+    assert_eq!(text(7)?["schema_version"], 2);
+    assert_eq!(text(8)?[0]["title"], "Test note");
+    assert_eq!(text(9)?["deleted"], true);
+    assert_eq!(text(10)?, json!([]));
     Ok(())
 }

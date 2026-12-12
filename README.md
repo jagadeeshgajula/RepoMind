@@ -38,6 +38,11 @@ Try it on the RepoMind checkout before connecting a client.
 repomind index --repo .
 repomind search --repo . --budget 450 "IndexReport"
 repomind inspect --repo . src/lib.rs
+repomind symbols --repo . refresh
+repomind dependents --repo . src/store.rs
+repomind outline --repo . --budget 800 --path src
+repomind search --repo . --path 'src/*.rs' --mode keyword "symbols_named"
+repomind status --repo .
 ```
 
 ## Connect a coding agent
@@ -60,7 +65,9 @@ Other local MCP clients can start `repomind serve --repo <worktree>` over stdio.
 
 Once connected, try asking the agent to use `repomind_search` to find where a feature is implemented and cite the relevant lines. Use `repomind_facts` for the declarations and imports in a file. The search tool defaults to 2,000 tokens with the `o200k` tokenizer. It also accepts `cl100k` or a UTF-8 byte budget.
 
-`repomind_remember` and `repomind_recall` save and retrieve notes about sessions, architectural choices, decisions, and errors. Use a session ID for session-specific notes. Omit the ID for architecture, decision, or error notes you want to share within the worktree.
+`repomind_symbols` finds where a function, type, or class is declared by name, exact matches first. `repomind_dependents` lists the files whose local imports resolve to a file, which helps before changing it. `repomind_outline` maps files and their declarations within a token budget, most imported files first, and accepts the same `paths` filter as search. A filter is a folder or file prefix, or a glob such as `*.ts` or `src/**/*.rs`. Exact symbol searches put the defining excerpt first. `repomind_status` reports index counts, the schema version, and the last refresh times.
+
+`repomind_remember` and `repomind_recall` save and retrieve notes about sessions, architectural choices, decisions, and errors. Use a session ID for session-specific notes. Omit the ID for architecture, decision, or error notes you want to share within the worktree. `repomind_recall` accepts a `query` that matches notes containing every word, and `repomind_forget` deletes a note by ID. Deleting a session note requires its session ID. The CLI offers the same `recall` and `forget` commands.
 
 ## What gets indexed
 

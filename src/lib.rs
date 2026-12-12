@@ -7,4 +7,7 @@ mod source;
 mod store;
 mod syntax;
 
-pub use engine::{Edge, Engine, FileFacts, IndexReport, Memory, MemoryKind, Symbol};
+pub use engine::{
+    Dependent, Edge, Engine, FileFacts, IndexReport, IndexStatus, Memory, MemoryKind, SYMBOL_KINDS,
+    Symbol, SymbolMatch,
+};

@@ -13,6 +13,7 @@ blake3 = "1"
 clap = { version = "4.5", features = ["derive"] }
 directories = "6"
 dunce = "1"
+globset = "0.4"
 ignore = "0.4"
 jsonc-parser = { version = "0.34", features = ["cst"] }
 notify = "8"

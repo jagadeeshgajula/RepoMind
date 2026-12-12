@@ -53,9 +53,18 @@ A TypeScript symbol query filled a 450-token budget with test references. The im
 - Verify the VS Code and Cursor UI flows and in-session Codex tool calls on real worktrees. The stdio subprocess test exercises both protocol versions.
 - Profile large repositories, improve full-reconciliation behavior, and add failure, overflow, and multi-process stress tests.
 - Expand grammar and dependency resolver coverage and evaluate optional offline embeddings. Current semantic search uses concept expansion and repository term associations.
-- Improve source ranking for exact symbol queries so a tight context budget can include the definition alongside tests and references. Cover the case with a self-contained TypeScript fixture.
+- Symbol lookup returns declarations only. Resolving references to a symbol needs a resolver beyond syntactic imports.
+- Note search is a substring scan over the worktree's notes. Add an index if note volume grows.
 - Extend the credential test corpus and ignore policy verification. Redaction is heuristic. Keep project-specific sensitive paths in `.repomindignore` before indexing.
-- Refine multiline credential detection so the source file containing the detector can be indexed.
+
+## Navigation and note management
+
+- Added symbol lookup by name and kind, reverse dependencies, a budgeted repository outline, index status, note text search, and note deletion. Each is available as an MCP tool and a CLI command. Search accepts path prefix and glob filters and a CLI mode and tokenizer.
+- Exact symbol queries put the declaring chunk first. The TypeScript fixture from the search ranking case now passes in keyword, semantic, and hybrid modes, and fails with the change disabled.
+- Rust `use` groups, including multi-line groups, now resolve each member module. Previously, multi-line groups were dropped and grouped imports did not resolve.
+- The private key check now requires a PEM header such as `-----BEGIN RSA PRIVATE KEY-----`. `src/source.rs` is indexed again.
+- The schema moved to version 2. A test downgrades a database to version 1 and verifies that reopening migrates it, keeps notes, and reparses files.
+- On Linux x64 with Rust 1.100.0, `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --locked` passed with 22 tests. A CLI run on this repository indexed 34 files, listed `src/engine.rs` and `src/lib.rs` as dependents of `src/store.rs`, and returned the outline, status, and filtered search.
 
 ## Release packaging
 
