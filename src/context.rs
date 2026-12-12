@@ -1,16 +1,23 @@
 use anyhow::{Result, ensure};
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::store::{self, Chunk};
+use crate::{
+    Symbol,
+    store::{self, Chunk},
+};
 
 const CANDIDATES: usize = 48;
 const MAX_QUERY_BYTES: usize = 1_024;
 const MAX_TERMS: usize = 24;
+const MAX_DEFINITION_TERMS: usize = 8;
+const MAX_PATH_FILTERS: usize = 16;
+const OUTLINE_DEPTH: usize = 2;
 pub const MAX_BUDGET: usize = 16_384;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
     Keyword,
@@ -19,7 +26,7 @@ pub enum SearchMode {
     Hybrid,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Tokenizer {
     #[default]
@@ -56,6 +63,173 @@ pub struct ContextPack {
     pub budget: usize,
     pub tokenizer: Tokenizer,
     pub citations: Vec<Citation>,
+}
+
+/// Restricts results to repository-relative path prefixes or glob patterns.
+/// A glob without a slash matches at any depth, like an ignore pattern.
+pub(crate) struct PathFilter {
+    prefixes: Vec<String>,
+    globs: Option<GlobSet>,
+}
+
+impl PathFilter {
+    pub(crate) fn new(patterns: &[String]) -> Result<Self> {
+        ensure!(
+            patterns.len() <= MAX_PATH_FILTERS,
+            "at most {MAX_PATH_FILTERS} path filters"
+        );
+        let mut prefixes = Vec::new();
+        let mut globs = GlobSetBuilder::new();
+        let mut has_globs = false;
+        for pattern in patterns {
+            let pattern = pattern.trim();
+            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+            let pattern = pattern.trim_end_matches('/');
+            ensure!(
+                !pattern.is_empty()
+                    && pattern.len() <= 256
+                    && !pattern.starts_with('/')
+                    && !pattern.contains('\\')
+                    && !pattern.split('/').any(|part| part == ".."),
+                "path filters must be repository-relative"
+            );
+            if pattern.contains(['*', '?', '[', '{']) {
+                let pattern = if pattern.contains('/') {
+                    pattern.to_owned()
+                } else {
+                    format!("**/{pattern}")
+                };
+                globs.add(Glob::new(&pattern)?);
+                has_globs = true;
+            } else {
+                prefixes.push(pattern.to_owned());
+            }
+        }
+        Ok(Self {
+            prefixes,
+            globs: has_globs.then(|| globs.build()).transpose()?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.prefixes.is_empty() && self.globs.is_none()
+    }
+
+    /// Filtered searches rank a deeper candidate pool before filtering.
+    pub(crate) fn candidates(&self) -> usize {
+        if self.is_empty() {
+            CANDIDATES
+        } else {
+            CANDIDATES * 8
+        }
+    }
+
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        self.is_empty()
+            || self.prefixes.iter().any(|prefix| {
+                path.strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            || self
+                .globs
+                .as_ref()
+                .is_some_and(|globs| globs.is_match(path))
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Outline {
+    pub text: String,
+    pub tokens: usize,
+    pub budget: usize,
+    pub tokenizer: Tokenizer,
+    pub files: usize,
+    pub truncated: bool,
+}
+
+pub(crate) struct OutlineBuilder {
+    lines: Vec<(String, bool)>,
+    estimate: usize,
+    budget: usize,
+    tokenizer: Tokenizer,
+    truncated: bool,
+}
+
+impl OutlineBuilder {
+    pub(crate) fn new(budget: usize, tokenizer: Tokenizer) -> Self {
+        Self {
+            lines: Vec::new(),
+            estimate: 0,
+            budget,
+            tokenizer,
+            truncated: false,
+        }
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.truncated
+    }
+
+    /// Add a file header and its declarations, nested by line containment.
+    pub(crate) fn add_file(&mut self, path: &str, symbols: &[Symbol]) {
+        let mut block = vec![format!("{path}\n")];
+        let mut parents: Vec<usize> = Vec::new();
+        for symbol in symbols {
+            while parents.last().is_some_and(|&last| last < symbol.last_line) {
+                parents.pop();
+            }
+            let depth = parents.len();
+            parents.push(symbol.last_line);
+            if depth < OUTLINE_DEPTH {
+                block.push(format!(
+                    "{}{} {} {}-{}\n",
+                    "  ".repeat(depth + 1),
+                    symbol.kind,
+                    symbol.name,
+                    symbol.first_line,
+                    symbol.last_line
+                ));
+            }
+        }
+        for (index, line) in block.into_iter().enumerate() {
+            let cost = self.tokenizer.count(&line);
+            if self.estimate + cost > self.budget {
+                self.truncated = true;
+                if index == 1 {
+                    self.lines.pop();
+                }
+                return;
+            }
+            self.estimate += cost;
+            self.lines.push((line, index == 0));
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Outline {
+        let mut text = self
+            .lines
+            .iter()
+            .map(|(line, _)| line.as_str())
+            .collect::<String>();
+        let mut tokens = self.tokenizer.count(&text);
+        while tokens > self.budget {
+            self.lines.pop();
+            while self.lines.last().is_some_and(|(_, header)| *header) {
+                self.lines.pop();
+            }
+            self.truncated = true;
+            text = self.lines.iter().map(|(line, _)| line.as_str()).collect();
+            tokens = self.tokenizer.count(&text);
+        }
+        Outline {
+            files: self.lines.iter().filter(|(_, header)| *header).count(),
+            text,
+            tokens,
+            budget: self.budget,
+            tokenizer: self.tokenizer,
+            truncated: self.truncated,
+        }
+    }
 }
 
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -169,7 +343,7 @@ fn query_features(query: &str, expand: bool) -> HashMap<String, f64> {
     features
 }
 
-fn semantic(conn: &Connection, query: &str, exact: &[Chunk]) -> Result<Vec<Chunk>> {
+fn semantic(conn: &Connection, query: &str, exact: &[Chunk], limit: usize) -> Result<Vec<Chunk>> {
     let mut features = query_features(query, true);
     // Learn associations from repeated terms in keyword hits in this worktree.
     let mut frequencies = HashMap::new();
@@ -198,7 +372,7 @@ fn semantic(conn: &Connection, query: &str, exact: &[Chunk]) -> Result<Vec<Chunk
     let mut hits = fts(
         conn,
         expanded.into_iter().map(|(term, _)| term.clone()),
-        CANDIDATES,
+        limit,
     )?
     .into_iter()
     .enumerate()
@@ -218,21 +392,55 @@ fn semantic(conn: &Connection, query: &str, exact: &[Chunk]) -> Result<Vec<Chunk
     Ok(hits.into_iter().map(|(_, chunk)| chunk).collect())
 }
 
-pub(crate) fn retrieve(conn: &Connection, query: &str, mode: SearchMode) -> Result<Vec<Chunk>> {
+/// Identifier-like query words that may name a declaration.
+fn definition_terms(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    query
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+        .filter(|term| term.len() >= 2 && term.len() <= 256)
+        .filter(|term| !STOP.contains(&term.to_lowercase().as_str()))
+        .filter(|term| seen.insert(term.to_lowercase()))
+        .take(MAX_DEFINITION_TERMS)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn retrieve(
+    conn: &Connection,
+    query: &str,
+    mode: SearchMode,
+    limit: usize,
+) -> Result<Vec<Chunk>> {
     ensure!(
         !query.trim().is_empty() && query.len() <= MAX_QUERY_BYTES,
         "query must contain 1 to 1024 bytes"
     );
+    let ranked = rank(conn, query, mode, limit)?;
+    // Declarations named in the query lead, so a tight budget includes the definition.
+    let definitions = store::definitions(conn, &definition_terms(query), MAX_DEFINITION_TERMS)?;
+    if definitions.is_empty() {
+        return Ok(ranked);
+    }
+    let mut seen = HashSet::new();
+    Ok(definitions
+        .into_iter()
+        .chain(ranked)
+        .filter(|chunk| seen.insert((chunk.path.clone(), chunk.first_line)))
+        .take(limit)
+        .collect())
+}
+
+fn rank(conn: &Connection, query: &str, mode: SearchMode, limit: usize) -> Result<Vec<Chunk>> {
     let mut seen = HashSet::new();
     let exact = fts(
         conn,
         words(query).filter(|term| seen.insert(term.clone())),
-        CANDIDATES,
+        limit,
     )?;
     if matches!(mode, SearchMode::Keyword) {
         return Ok(exact);
     }
-    let semantic = semantic(conn, query, &exact)?;
+    let semantic = semantic(conn, query, &exact, limit)?;
     if matches!(mode, SearchMode::Semantic) {
         return Ok(semantic);
     }
@@ -254,7 +462,7 @@ pub(crate) fn retrieve(conn: &Connection, query: &str, mode: SearchMode) -> Resu
     Ok(hits
         .into_iter()
         .map(|(_, chunk)| chunk)
-        .take(CANDIDATES)
+        .take(limit)
         .collect())
 }
 

@@ -13,7 +13,52 @@ use crate::{context, source, store, syntax};
 pub struct Engine {
     root: PathBuf,
     identity: String,
+    database: PathBuf,
     conn: Connection,
+}
+
+pub const SYMBOL_KINDS: &[&str] = &[
+    "function",
+    "method",
+    "struct",
+    "enum",
+    "interface",
+    "type",
+    "module",
+    "constant",
+    "class",
+    "macro",
+];
+
+#[derive(Debug, Serialize)]
+pub struct SymbolMatch {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub first_line: usize,
+    pub last_line: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Dependent {
+    pub path: String,
+    pub line: usize,
+    pub target: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct IndexStatus {
+    pub root: String,
+    pub database: String,
+    pub schema_version: i64,
+    pub files: usize,
+    pub chunks: usize,
+    pub symbols: usize,
+    pub dependencies: usize,
+    pub shared_notes: usize,
+    pub last_full_refresh: Option<i64>,
+    pub last_refresh: Option<i64>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -47,7 +92,7 @@ pub struct Edge {
     pub resolved_path: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
     Session,
@@ -143,6 +188,7 @@ impl Engine {
         Ok(Self {
             root,
             identity,
+            database,
             conn,
         })
     }
@@ -164,6 +210,8 @@ impl Engine {
         for key in previous {
             report.removed += store::remove(&tx, &key)?;
         }
+        store::mark_refreshed(&tx, "last_full_refresh")?;
+        store::mark_refreshed(&tx, "last_refresh")?;
         tx.commit()?;
         Ok(report)
     }
@@ -180,6 +228,7 @@ impl Engine {
                 report.removed += store::remove(&tx, key)?;
             }
         }
+        store::mark_refreshed(&tx, "last_refresh")?;
         tx.commit()?;
         Ok(report)
     }
@@ -191,13 +240,29 @@ impl Engine {
         budget: usize,
         tokenizer: context::Tokenizer,
     ) -> Result<context::ContextPack> {
+        self.search_in(query, mode, budget, tokenizer, &[])
+    }
+
+    /// Search only files matching path prefixes or glob patterns.
+    pub fn search_in(
+        &self,
+        query: &str,
+        mode: context::SearchMode,
+        budget: usize,
+        tokenizer: context::Tokenizer,
+        paths: &[String],
+    ) -> Result<context::ContextPack> {
         self.check_root()?;
         context::validate_budget(budget)?;
+        let filter = context::PathFilter::new(paths)?;
         let snapshot = self.conn.unchecked_transaction()?;
-        let ranked = context::retrieve(&snapshot, query, mode)?;
+        let ranked = context::retrieve(&snapshot, query, mode, filter.candidates())?;
         let mut verified = HashMap::new();
         let mut chunks = Vec::new();
-        for chunk in ranked {
+        for chunk in ranked
+            .into_iter()
+            .filter(|chunk| filter.matches(&chunk.path))
+        {
             let fresh = match verified.get(&chunk.path) {
                 Some(&fresh) => fresh,
                 None => {
@@ -233,6 +298,138 @@ impl Engine {
         Ok(Some(facts))
     }
 
+    /// Find declarations by name across current indexed files.
+    pub fn symbols(
+        &self,
+        name: &str,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SymbolMatch>> {
+        self.check_root()?;
+        ensure!(
+            !name.trim().is_empty() && name.len() <= 256,
+            "symbol name must contain 1 to 256 bytes"
+        );
+        ensure!((1..=100).contains(&limit), "symbol limit must be 1 to 100");
+        ensure!(
+            kind.is_none_or(|kind| SYMBOL_KINDS.contains(&kind)),
+            "unknown symbol kind"
+        );
+        let snapshot = self.conn.unchecked_transaction()?;
+        let mut verified = HashMap::new();
+        let mut matches = Vec::new();
+        for candidate in store::symbols_named(&snapshot, name.trim(), kind, limit * 4)? {
+            let fresh = match verified.get(&candidate.path) {
+                Some(&fresh) => fresh,
+                None => {
+                    let fresh = is_fresh(&self.root, &snapshot, &candidate.path)?;
+                    verified.insert(candidate.path.clone(), fresh);
+                    fresh
+                }
+            };
+            if fresh {
+                matches.push(candidate);
+                if matches.len() == limit {
+                    break;
+                }
+            }
+        }
+        snapshot.commit()?;
+        Ok(matches)
+    }
+
+    /// List current files whose resolved imports point to a file.
+    pub fn dependents(&self, path: &str) -> Result<Option<Vec<Dependent>>> {
+        self.check_root()?;
+        let snapshot = self.conn.unchecked_transaction()?;
+        if !is_fresh(&self.root, &snapshot, path)? {
+            return Ok(None);
+        }
+        let indexed = store::file_paths(&snapshot)?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let mut verified = HashMap::new();
+        let mut dependents = Vec::new();
+        for (source, edge) in store::all_edges(&snapshot)? {
+            if !resolve(&indexed, &source, &edge).contains(path) {
+                continue;
+            }
+            let fresh = match verified.get(&source) {
+                Some(&fresh) => fresh,
+                None => {
+                    let fresh = is_fresh(&self.root, &snapshot, &source)?;
+                    verified.insert(source.clone(), fresh);
+                    fresh
+                }
+            };
+            if fresh {
+                dependents.push(Dependent {
+                    path: source,
+                    line: edge.line,
+                    target: edge.target,
+                    kind: edge.kind,
+                });
+            }
+        }
+        snapshot.commit()?;
+        Ok(Some(dependents))
+    }
+
+    /// Compile a map of files and their declarations, most imported files first.
+    pub fn outline(
+        &self,
+        paths: &[String],
+        budget: usize,
+        tokenizer: context::Tokenizer,
+    ) -> Result<context::Outline> {
+        self.check_root()?;
+        context::validate_budget(budget)?;
+        let filter = context::PathFilter::new(paths)?;
+        let snapshot = self.conn.unchecked_transaction()?;
+        let indexed = store::file_paths(&snapshot)?
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let mut importers: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for (source, edge) in store::all_edges(&snapshot)? {
+            for target in resolve(&indexed, &source, &edge) {
+                importers.entry(target).or_default().insert(source.clone());
+            }
+        }
+        let mut files: Vec<(String, Vec<Symbol>)> = Vec::new();
+        for (path, symbol) in store::all_symbols(&snapshot)? {
+            if !filter.matches(&path) {
+                continue;
+            }
+            match files.last_mut() {
+                Some((last, symbols)) if *last == path => symbols.push(symbol),
+                _ => files.push((path, vec![symbol])),
+            }
+        }
+        files.sort_by(|(left, _), (right, _)| {
+            let count = |path: &String| importers.get(path).map_or(0, BTreeSet::len);
+            count(right).cmp(&count(left)).then_with(|| left.cmp(right))
+        });
+        let mut outline = context::OutlineBuilder::new(budget, tokenizer);
+        for (path, symbols) in files {
+            if outline.is_full() {
+                break;
+            }
+            if is_fresh(&self.root, &snapshot, &path)? {
+                outline.add_file(&path, &symbols);
+            }
+        }
+        snapshot.commit()?;
+        Ok(outline.finish())
+    }
+
+    pub fn status(&self) -> Result<IndexStatus> {
+        self.check_root()?;
+        let mut status = store::status(&self.conn)?;
+        status.root = self.root.to_string_lossy().into_owned();
+        status.database = self.database.to_string_lossy().into_owned();
+        Ok(status)
+    }
+
     pub fn remember(
         &mut self,
         kind: MemoryKind,
@@ -264,9 +461,42 @@ impl Engine {
         session: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Memory>> {
+        self.recall_matching(kind, session, None, limit)
+    }
+
+    /// Recall notes whose title or body contains every word of the query.
+    pub fn recall_matching(
+        &self,
+        kind: Option<MemoryKind>,
+        session: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Memory>> {
         self.check_root()?;
         ensure!((1..=50).contains(&limit), "memory limit must be 1 to 50");
-        store::recall(&self.conn, kind, session, limit)
+        let terms = match query {
+            Some(query) => {
+                ensure!(
+                    !query.trim().is_empty() && query.len() <= 1_024,
+                    "note query must contain 1 to 1024 bytes"
+                );
+                query
+                    .split_whitespace()
+                    .map(str::to_lowercase)
+                    .collect::<Vec<_>>()
+            }
+            None => Vec::new(),
+        };
+        store::recall(&self.conn, kind, session, &terms, limit)
+    }
+
+    /// Delete a shared note, or a session note when its session ID is given.
+    pub fn forget(&mut self, id: i64, session: Option<&str>) -> Result<bool> {
+        self.check_root()?;
+        let tx = store::begin(&mut self.conn)?;
+        let deleted = store::forget(&tx, id, session)?;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     fn check_root(&self) -> Result<()> {
@@ -316,6 +546,15 @@ fn file_identity(path: &Path, metadata: &fs::Metadata) -> Result<String> {
         info.file_index(),
         metadata.creation_time()
     ))
+}
+
+/// Indexed files an edge imports, excluding the importing file.
+fn resolve(indexed: &BTreeSet<String>, source: &str, edge: &Edge) -> BTreeSet<String> {
+    syntax::targets(source, &edge.kind, &edge.target)
+        .into_iter()
+        .filter_map(|paths| paths.into_iter().find(|path| indexed.contains(path)))
+        .filter(|path| path != source)
+        .collect()
 }
 
 fn is_fresh(root: &Path, conn: &Connection, key: &str) -> Result<bool> {

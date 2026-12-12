@@ -23,6 +23,8 @@ static SECRET_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@",
     ]).expect("valid redaction patterns")
 });
+static PEM_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-----BEGIN [A-Z0-9 ]{1,64}-----").expect("valid PEM pattern"));
 static MULTILINE_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:[a-z0-9_-]*[_-])?(?:api[_-]?key|private[_-]?key|client[_-]?secret|secret|password|auth[_-]?token|access[_-]?token|refresh[_-]?token|token)["']?\s*[:=]\s*(?:"""|'''|\x60[^\x60]*$|[>|][+\-]?\s*$)"#)
         .expect("valid multiline redaction pattern")
@@ -252,7 +254,7 @@ fn absent_at<T>(result: io::Result<T>) -> Result<Option<T>> {
 }
 
 pub(crate) fn has_multiline_secret(text: &str) -> bool {
-    text.contains("-----BEGIN ") || text.lines().any(|line| MULTILINE_SECRET.is_match(line))
+    PEM_BLOCK.is_match(text) || text.lines().any(|line| MULTILINE_SECRET.is_match(line))
 }
 
 pub(crate) fn redact(text: &str) -> String {

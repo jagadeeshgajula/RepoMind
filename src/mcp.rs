@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    Engine, MemoryKind,
+    Engine, MemoryKind, SYMBOL_KINDS,
     context::{MAX_BUDGET, SearchMode, Tokenizer},
     watch::WatchService,
 };
@@ -197,7 +197,15 @@ fn dispatch(
             };
             if !matches!(
                 name,
-                "repomind_search" | "repomind_facts" | "repomind_remember" | "repomind_recall"
+                "repomind_search"
+                    | "repomind_facts"
+                    | "repomind_symbols"
+                    | "repomind_dependents"
+                    | "repomind_outline"
+                    | "repomind_status"
+                    | "repomind_remember"
+                    | "repomind_recall"
+                    | "repomind_forget"
             ) {
                 return Some(error(id, -32602, "Unknown tool"));
             }
@@ -282,6 +290,22 @@ fn tools() -> Vec<Value> {
     let kind = json!({"enum":["session","architecture","decision","error"]});
     let session =
         json!({"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-zA-Z0-9_.-]+$"});
+    let tokenizer = json!({"enum":["o200k","cl100k","utf8_bytes"],"default":"o200k"});
+    let paths = json!({
+        "type":"array","maxItems":16,
+        "items":{"type":"string","minLength":1,"maxLength":256},
+        "description":"Repository-relative folder or file prefixes, or globs such as *.ts or src/**/*.rs."
+    });
+    let path = json!({"type":"string","minLength":1,"maxLength":4096});
+    let mut forget = tool(
+        "repomind_forget",
+        "Delete a worktree note by ID. Session notes also require their session ID.",
+        false,
+        &["id"],
+        json!({"id":{"type":"integer","minimum":1}, "session":session}),
+    );
+    forget["annotations"]["destructiveHint"] = json!(true);
+    forget["annotations"]["idempotentHint"] = json!(true);
     vec![
         tool(
             "repomind_search",
@@ -292,7 +316,8 @@ fn tools() -> Vec<Value> {
                 "query":{"type":"string","minLength":1,"maxLength":1024},
                 "mode":{"enum":["keyword","semantic","hybrid"],"default":"hybrid"},
                 "budget":{"type":"integer","minimum":1,"maximum":MAX_BUDGET,"default":2000},
-                "tokenizer":{"enum":["o200k","cl100k","utf8_bytes"],"default":"o200k"}
+                "tokenizer":tokenizer,
+                "paths":paths
             }),
         ),
         tool(
@@ -300,7 +325,43 @@ fn tools() -> Vec<Value> {
             "List symbols and outgoing dependency edges for a current repository file.",
             true,
             &["path"],
-            json!({"path":{"type":"string","minLength":1,"maxLength":4096}}),
+            json!({"path":path}),
+        ),
+        tool(
+            "repomind_symbols",
+            "Find where functions, types, classes, and other declarations are defined, by name.",
+            true,
+            &["name"],
+            json!({
+                "name":{"type":"string","minLength":1,"maxLength":256},
+                "kind":{"enum":SYMBOL_KINDS},
+                "limit":{"type":"integer","minimum":1,"maximum":100,"default":20}
+            }),
+        ),
+        tool(
+            "repomind_dependents",
+            "List current repository files whose local imports resolve to a file.",
+            true,
+            &["path"],
+            json!({"path":path}),
+        ),
+        tool(
+            "repomind_outline",
+            "Map files and their declarations within a context budget, most imported files first.",
+            true,
+            &[],
+            json!({
+                "paths":paths,
+                "budget":{"type":"integer","minimum":1,"maximum":MAX_BUDGET,"default":2000},
+                "tokenizer":tokenizer
+            }),
+        ),
+        tool(
+            "repomind_status",
+            "Report index counts, schema version, and the last refresh times for this worktree.",
+            true,
+            &[],
+            json!({}),
         ),
         tool(
             "repomind_remember",
@@ -318,8 +379,13 @@ fn tools() -> Vec<Value> {
             "Read recent worktree notes, including private session notes when a session ID is provided.",
             true,
             &[],
-            json!({"kind":kind, "session":session, "limit":{"type":"integer","minimum":1,"maximum":50,"default":10}}),
+            json!({
+                "kind":kind, "session":session,
+                "query":{"type":"string","minLength":1,"maxLength":1024,"description":"Return notes whose title or body contains every word."},
+                "limit":{"type":"integer","minimum":1,"maximum":50,"default":10}
+            }),
         ),
+        forget,
     ]
 }
 
@@ -346,12 +412,43 @@ struct Search {
     #[serde(default)]
     tokenizer: Tokenizer,
     budget: Option<usize>,
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Facts {
     path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Symbols {
+    name: String,
+    kind: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Outline {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    tokenizer: Tokenizer,
+    budget: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Status {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Forget {
+    id: i64,
+    session: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -368,7 +465,13 @@ struct Remember {
 struct Recall {
     kind: Option<MemoryKind>,
     session: Option<String>,
+    query: Option<String>,
     limit: Option<usize>,
+}
+
+fn check_path(path: &str) -> Result<()> {
+    ensure!((1..=4096).contains(&path.len()), "invalid path length");
+    Ok(())
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
@@ -380,20 +483,18 @@ fn call(engine: &mut Engine, name: &str, args: Value) -> Result<String> {
         "repomind_search" => {
             let input: Search = decode(args)?;
             Ok(engine
-                .search(
+                .search_in(
                     &input.query,
                     input.mode,
                     input.budget.unwrap_or(2_000),
                     input.tokenizer,
+                    &input.paths,
                 )?
                 .text)
         }
         "repomind_facts" => {
             let input: Facts = decode(args)?;
-            ensure!(
-                (1..=4096).contains(&input.path.len()),
-                "invalid path length"
-            );
+            check_path(&input.path)?;
             let Some(mut facts) = engine.facts(&input.path)? else {
                 return Ok("No current indexed file at that path.".into());
             };
@@ -403,6 +504,46 @@ fn call(engine: &mut Engine, name: &str, args: Value) -> Result<String> {
             Ok(serde_json::to_string(
                 &json!({"facts":facts,"truncated":truncated}),
             )?)
+        }
+        "repomind_symbols" => {
+            let input: Symbols = decode(args)?;
+            let symbols = engine.symbols(
+                &input.name,
+                input.kind.as_deref(),
+                input.limit.unwrap_or(20),
+            )?;
+            Ok(serde_json::to_string(&json!({"symbols":symbols}))?)
+        }
+        "repomind_dependents" => {
+            let input: Facts = decode(args)?;
+            check_path(&input.path)?;
+            let Some(mut dependents) = engine.dependents(&input.path)? else {
+                return Ok("No current indexed file at that path.".into());
+            };
+            let truncated = dependents.len() > 200;
+            dependents.truncate(200);
+            Ok(serde_json::to_string(
+                &json!({"dependents":dependents,"truncated":truncated}),
+            )?)
+        }
+        "repomind_outline" => {
+            let input: Outline = decode(args)?;
+            let outline =
+                engine.outline(&input.paths, input.budget.unwrap_or(2_000), input.tokenizer)?;
+            Ok(if outline.text.is_empty() {
+                "No current indexed declarations match.".into()
+            } else {
+                outline.text
+            })
+        }
+        "repomind_status" => {
+            let Status {} = decode(args)?;
+            Ok(serde_json::to_string(&engine.status()?)?)
+        }
+        "repomind_forget" => {
+            let input: Forget = decode(args)?;
+            let deleted = engine.forget(input.id, input.session.as_deref())?;
+            Ok(serde_json::to_string(&json!({"deleted":deleted}))?)
         }
         "repomind_remember" => {
             let input: Remember = decode(args)?;
@@ -416,9 +557,10 @@ fn call(engine: &mut Engine, name: &str, args: Value) -> Result<String> {
         }
         "repomind_recall" => {
             let input: Recall = decode(args)?;
-            let notes = engine.recall(
+            let notes = engine.recall_matching(
                 input.kind,
                 input.session.as_deref(),
+                input.query.as_deref(),
                 input.limit.unwrap_or(10),
             )?;
             Ok(serde_json::to_string(&notes)?)

@@ -686,6 +686,7 @@ dependencies = [
  "clap",
  "directories",
  "dunce",
+ "globset",
  "ignore",
  "jsonc-parser",
  "notify",
