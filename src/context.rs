@@ -423,8 +423,8 @@ pub(crate) fn retrieve(
     );
     let ranked = rank(conn, query, mode, limit, keep)?;
     // Declarations named in the query lead, so a tight budget includes the definition.
-    let mut definitions = store::definitions(conn, &definition_terms(query), MAX_DEFINITION_TERMS)?;
-    definitions.retain(|chunk| keep.is_none_or(|keep| keep(&chunk.path)));
+    let definitions =
+        store::definitions(conn, &definition_terms(query), MAX_DEFINITION_TERMS, keep)?;
     if definitions.is_empty() {
         return Ok(ranked);
     }

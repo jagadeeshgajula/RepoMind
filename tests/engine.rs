@@ -270,6 +270,24 @@ fn finds_symbols_by_name_and_kind() -> Result<()> {
 }
 
 #[test]
+fn symbol_limits_count_only_fresh_matches() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut index, root) = engine(temp.path())?;
+    for number in 0..5 {
+        fs::write(root.join(format!("a{number}.rs")), "pub struct Parser;\n")?;
+    }
+    fs::write(root.join("z.rs"), "pub struct Parser;\n")?;
+    index.refresh()?;
+    assert_eq!(index.symbols("Parser", None, 1)?[0].path, "a0.rs");
+
+    fs::write(root.join(".repomindignore"), "a*.rs\n")?;
+    let matches = index.symbols("Parser", None, 1)?;
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].path, "z.rs");
+    Ok(())
+}
+
+#[test]
 fn lists_dependents_and_outlines_most_imported_files_first() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (mut index, root) = engine(temp.path())?;
@@ -326,6 +344,47 @@ fn lists_dependents_and_outlines_most_imported_files_first() -> Result<()> {
 }
 
 #[test]
+fn dependents_resolve_past_stale_targets_like_inspect() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut index, root) = engine(temp.path())?;
+    fs::create_dir_all(root.join("config"))?;
+    fs::write(root.join("config.ts"), "export const config = 1;\n")?;
+    fs::write(root.join("config/index.ts"), "export const config = 2;\n")?;
+    fs::write(root.join("app.ts"), "import { config } from './config';\n")?;
+    index.refresh()?;
+    assert_eq!(index.dependents("config.ts")?.unwrap()[0].path, "app.ts");
+    assert!(index.dependents("config/index.ts")?.unwrap().is_empty());
+
+    fs::remove_file(root.join("config.ts"))?;
+    assert_eq!(
+        index.facts("app.ts")?.unwrap().dependencies[0]
+            .resolved_path
+            .as_deref(),
+        Some("config/index.ts")
+    );
+    let dependents = index.dependents("config/index.ts")?.unwrap();
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(dependents[0].path, "app.ts");
+    Ok(())
+}
+
+#[test]
+fn outline_ignores_imports_from_stale_sources() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut index, root) = engine(temp.path())?;
+    fs::write(root.join("a.ts"), "export function first() {}\n")?;
+    fs::write(root.join("z.ts"), "export function last() {}\n")?;
+    fs::write(root.join("importer.ts"), "import { last } from './z';\n")?;
+    index.refresh()?;
+    let outline = || index.outline(&[], 1_000, Tokenizer::Utf8Bytes);
+    assert!(outline()?.text.starts_with("z.ts\n"));
+
+    fs::write(root.join("importer.ts"), "import { first } from './a';\n")?;
+    assert!(outline()?.text.starts_with("a.ts\n"));
+    Ok(())
+}
+
+#[test]
 fn exact_symbol_queries_return_the_definition_before_test_references() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (mut index, root) = engine(temp.path())?;
@@ -353,6 +412,32 @@ fn exact_symbol_queries_return_the_definition_before_test_references() -> Result
         let result = index.search("parseConfig", mode, 80, Tokenizer::O200k)?;
         assert_eq!(result.citations[0].path, "src/config.ts", "{mode:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn scoped_search_prioritizes_definitions_inside_the_scope() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut index, root) = engine(temp.path())?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join("outside"))?;
+    for number in 0..8 {
+        fs::write(
+            root.join(format!("outside/def{number}.rs")),
+            "pub struct Widget;\n",
+        )?;
+    }
+    fs::write(root.join("src/a.txt"), "Widget Widget Widget Widget\n")?;
+    fs::write(root.join("src/z.rs"), "pub struct Widget;\n")?;
+    index.refresh()?;
+    let result = index.search_in(
+        "Widget",
+        SearchMode::Keyword,
+        46,
+        Tokenizer::Utf8Bytes,
+        &["src".into()],
+    )?;
+    assert_eq!(result.citations[0].path, "src/z.rs");
     Ok(())
 }
 

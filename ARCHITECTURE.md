@@ -24,7 +24,7 @@ RepoMind honors Git and repository ignore files, including `.repomindignore`. It
 
 Tree-sitter extracts named declarations and import or module edges for Rust, Python, JavaScript, TypeScript, and TSX. Edges are persisted with their source lines. Retrieval resolves common intra-worktree module paths and returns unresolved external or dynamic references as text. The graph is syntactic and has no compiler or package resolver. Rust `use` groups resolve each member to its module. Reverse dependencies and the outline's import counts are computed from the same resolver over current indexed files. Symbol lookup uses a lowercase name index and revalidates each file before returning it.
 
-Search places chunks that declare an identifier named in the query ahead of the ranked results, so a tight budget includes the definition before references. Path filters restrict both the ranked pool and the returned excerpts, and filtered searches rank a deeper candidate pool.
+Search places chunks that declare an identifier named in the query ahead of the ranked results, so a tight budget includes the definition before references. Path filters restrict both definition and ranked keyword/semantic candidates before their respective limits are applied.
 
 Schema version 2 adds the symbol name index and refresh timestamps. Opening a version 1 database migrates it in place, keeps notes, and marks indexed files for reparsing on the next refresh.
 

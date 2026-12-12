@@ -359,6 +359,7 @@ pub(crate) fn symbols_named(
     name: &str,
     kind: Option<&str>,
     limit: usize,
+    mut keep: impl FnMut(&str) -> Result<bool>,
 ) -> Result<Vec<SymbolMatch>> {
     let escaped = name
         .replace('\\', "\\\\")
@@ -372,23 +373,35 @@ pub(crate) fn symbols_named(
                      ELSE 3 END AS rank
          FROM symbols
          WHERE lower(name) LIKE '%' || lower(?2) || '%' ESCAPE '\' AND (?3 IS NULL OR kind = ?3)
-         ORDER BY rank, length(name), path, first_line LIMIT ?4",
+         ORDER BY rank, length(name), path, first_line",
     )?;
-    Ok(stmt
-        .query_map(params![name, escaped, kind, limit], |row| {
-            Ok(SymbolMatch {
-                path: row.get(0)?,
+    let mut rows = stmt.query(params![name, escaped, kind])?;
+    let mut matches = Vec::new();
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        if keep(&path)? {
+            matches.push(SymbolMatch {
+                path,
                 name: row.get(1)?,
                 kind: row.get(2)?,
                 first_line: row.get(3)?,
                 last_line: row.get(4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+            });
+            if matches.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(matches)
 }
 
 /// Chunks containing definitions named by the terms, exact-case matches first.
-pub(crate) fn definitions(conn: &Connection, terms: &[String], limit: usize) -> Result<Vec<Chunk>> {
+pub(crate) fn definitions(
+    conn: &Connection,
+    terms: &[String],
+    limit: usize,
+    keep: Option<&dyn Fn(&str) -> bool>,
+) -> Result<Vec<Chunk>> {
     let mut stmt = conn.prepare_cached(
         "SELECT c.path, c.first_line, c.last_line, c.body
          FROM symbols s JOIN chunks c
@@ -396,17 +409,24 @@ pub(crate) fn definitions(conn: &Connection, terms: &[String], limit: usize) -> 
          WHERE lower(s.name) = lower(?1)
          ORDER BY s.name = ?1 DESC, c.path, c.first_line LIMIT ?2",
     )?;
+    let sql_limit = if keep.is_some() { -1 } else { limit as i64 };
     let mut chunks = Vec::new();
     for term in terms {
-        for chunk in stmt.query_map(params![term, limit], |row| {
-            Ok(Chunk {
-                path: row.get(0)?,
-                first_line: row.get(1)?,
-                last_line: row.get(2)?,
-                body: row.get(3)?,
-            })
-        })? {
-            chunks.push(chunk?);
+        let start = chunks.len();
+        let mut rows = stmt.query(params![term, sql_limit])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            if keep.is_none_or(|keep| keep(&path)) {
+                chunks.push(Chunk {
+                    path,
+                    first_line: row.get(1)?,
+                    last_line: row.get(2)?,
+                    body: row.get(3)?,
+                });
+                if chunks.len() - start == limit {
+                    break;
+                }
+            }
         }
     }
     Ok(chunks)
