@@ -10,7 +10,39 @@ const MAX_QUERY_BYTES: usize = 1_024;
 const MAX_TERMS: usize = 24;
 pub const MAX_BUDGET: usize = 16_384;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchScope {
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl SearchScope {
+    fn filters(&self) -> Result<(String, String)> {
+        for patterns in [&self.include, &self.exclude] {
+            ensure!(
+                patterns.len() <= 16,
+                "use at most 16 include or exclude patterns"
+            );
+            for pattern in patterns {
+                ensure!(
+                    !pattern.is_empty()
+                        && pattern.len() <= 256
+                        && !pattern.starts_with('/')
+                        && !pattern.contains(['\\', ':', '\0', '\r', '\n'])
+                        && !pattern.split('/').any(|part| matches!(part, "." | "..")),
+                    "invalid repository path pattern"
+                );
+            }
+        }
+        Ok((
+            serde_json::to_string(&self.include)?,
+            serde_json::to_string(&self.exclude)?,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
     Keyword,
@@ -19,7 +51,7 @@ pub enum SearchMode {
     Hybrid,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Tokenizer {
     #[default]
@@ -64,7 +96,7 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_lowercase)
 }
 
-fn identifier_parts(text: &str) -> BTreeSet<String> {
+pub(crate) fn identifier_parts(text: &str) -> BTreeSet<String> {
     let mut separated = String::with_capacity(text.len());
     let mut previous = ' ';
     for ch in text.chars() {
@@ -81,6 +113,7 @@ fn fts(
     conn: &Connection,
     terms: impl IntoIterator<Item = String>,
     limit: usize,
+    filters: &(String, String),
 ) -> Result<Vec<Chunk>> {
     // Only strings produced by words() or fixed dictionary entries enter FTS syntax.
     let expression = terms
@@ -92,7 +125,7 @@ fn fts(
     if expression.is_empty() {
         return Ok(Vec::new());
     }
-    store::chunks(conn, &expression, limit)
+    store::chunks(conn, &expression, limit, filters)
 }
 
 const CONCEPTS: &[&[&str]] = &[
@@ -169,7 +202,12 @@ fn query_features(query: &str, expand: bool) -> HashMap<String, f64> {
     features
 }
 
-fn semantic(conn: &Connection, query: &str, exact: &[Chunk]) -> Result<Vec<Chunk>> {
+fn semantic(
+    conn: &Connection,
+    query: &str,
+    exact: &[Chunk],
+    filters: &(String, String),
+) -> Result<Vec<Chunk>> {
     let mut features = query_features(query, true);
     // Learn associations from repeated terms in keyword hits in this worktree.
     let mut frequencies = HashMap::new();
@@ -199,6 +237,7 @@ fn semantic(conn: &Connection, query: &str, exact: &[Chunk]) -> Result<Vec<Chunk
         conn,
         expanded.into_iter().map(|(term, _)| term.clone()),
         CANDIDATES,
+        filters,
     )?
     .into_iter()
     .enumerate()
@@ -218,30 +257,35 @@ fn semantic(conn: &Connection, query: &str, exact: &[Chunk]) -> Result<Vec<Chunk
     Ok(hits.into_iter().map(|(_, chunk)| chunk).collect())
 }
 
-pub(crate) fn retrieve(conn: &Connection, query: &str, mode: SearchMode) -> Result<Vec<Chunk>> {
+pub(crate) fn retrieve(
+    conn: &Connection,
+    query: &str,
+    mode: SearchMode,
+    scope: &SearchScope,
+) -> Result<Vec<Chunk>> {
     ensure!(
         !query.trim().is_empty() && query.len() <= MAX_QUERY_BYTES,
         "query must contain 1 to 1024 bytes"
     );
+    let filters = scope.filters()?;
     let mut seen = HashSet::new();
     let exact = fts(
         conn,
         words(query).filter(|term| seen.insert(term.clone())),
         CANDIDATES,
+        &filters,
     )?;
     if matches!(mode, SearchMode::Keyword) {
         return Ok(exact);
     }
-    let semantic = semantic(conn, query, &exact)?;
+    let semantic = semantic(conn, query, &exact, &filters)?;
     if matches!(mode, SearchMode::Semantic) {
         return Ok(semantic);
     }
     let mut fused = HashMap::new();
     for ranking in [exact, semantic] {
         for (rank, chunk) in ranking.into_iter().enumerate() {
-            let (score, _) = fused
-                .entry((chunk.path.clone(), chunk.first_line))
-                .or_insert((0.0, chunk));
+            let (score, _) = fused.entry(chunk.id).or_insert((0.0, chunk));
             *score += 1.0 / (20 + rank) as f64;
         }
     }
@@ -251,11 +295,54 @@ pub(crate) fn retrieve(conn: &Connection, query: &str, mode: SearchMode) -> Resu
             .then_with(|| left.path.cmp(&right.path))
             .then_with(|| left.first_line.cmp(&right.first_line))
     });
-    Ok(hits
+    let mut definitions = if query.trim().chars().all(identifier_char) {
+        store::definitions(conn, query.trim(), 8, &filters)?
+    } else {
+        Vec::new()
+    };
+    definitions.retain_mut(|chunk| {
+        // Locate the spelling in the declaration range, including multiline signatures.
+        let start = chunk
+            .anchor
+            .unwrap_or(chunk.first_line)
+            .saturating_sub(chunk.first_line);
+        if let Some(offset) = chunk
+            .body
+            .lines()
+            .enumerate()
+            .skip(start)
+            .find_map(|(offset, line)| literal_match(line, query.trim()).then_some(offset))
+        {
+            chunk.anchor = Some(chunk.first_line + offset);
+            true
+        } else {
+            false
+        }
+    });
+    let mut seen = HashSet::new();
+    Ok(definitions
         .into_iter()
-        .map(|(_, chunk)| chunk)
+        .chain(hits.into_iter().map(|(_, chunk)| chunk))
+        .filter(|chunk| seen.insert(chunk.id))
         .take(CANDIDATES)
         .collect())
+}
+
+fn identifier_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn literal_match(line: &str, query: &str) -> bool {
+    literal_offset(line, query).is_some()
+}
+
+fn literal_offset(line: &str, query: &str) -> Option<usize> {
+    line.match_indices(query).find_map(|(offset, _)| {
+        let before = line[..offset].chars().next_back();
+        let after = line[offset + query.len()..].chars().next();
+        (!before.is_some_and(identifier_char) && !after.is_some_and(identifier_char))
+            .then_some(offset)
+    })
 }
 
 pub(crate) fn validate_budget(budget: usize) -> Result<()> {
@@ -278,25 +365,40 @@ pub(crate) fn compile(
     let mut citations = Vec::new();
     let mut tokens = 0;
     let features = query_features(query, !matches!(mode, SearchMode::Keyword));
-    for chunk in chunks {
+    'candidate: for chunk in chunks {
         if tokens >= budget {
             break;
         }
         let lines = chunk.body.lines().collect::<Vec<_>>();
-        let anchor = lines
-            .iter()
-            .enumerate()
-            .map(|(index, line)| {
-                let score: f64 = identifier_parts(line)
+        let preferred = chunk
+            .anchor
+            .map(|line| line.saturating_sub(chunk.first_line))
+            .or_else(|| {
+                lines
                     .iter()
-                    .filter_map(|term| features.get(term))
-                    .sum();
-                (index, score)
-            })
-            .max_by(|(left, a), (right, b)| a.total_cmp(b).then_with(|| right.cmp(left)))
-            .map_or(0, |(index, _)| index);
+                    .position(|line| literal_match(line, query.trim()))
+            });
+        let anchor = preferred.unwrap_or_else(|| {
+            lines
+                .iter()
+                .enumerate()
+                .map(|(index, line)| {
+                    let score: f64 = identifier_parts(line)
+                        .iter()
+                        .filter_map(|term| features.get(term))
+                        .sum();
+                    (index, score)
+                })
+                .max_by(|(left, a), (right, b)| a.total_cmp(b).then_with(|| right.cmp(left)))
+                .map_or(0, |(index, _)| index)
+        });
         let checkpoint = text.len();
-        for count in (1..=lines.len()).rev() {
+        // Exact BPE counts are not monotone across excerpt boundaries.
+        // Geometrically shrink the window and verify the complete output each time.
+        let mut windows = std::iter::successors(Some(lines.len()), |&count| {
+            (count > 1).then_some(count.div_ceil(2))
+        });
+        for count in windows.by_ref() {
             let offset = anchor.saturating_sub(count / 2).min(lines.len() - count);
             let first = chunk.first_line + offset;
             let last = (first + count - 1).min(chunk.last_line);
@@ -316,9 +418,40 @@ pub(crate) fn compile(
                     last_line: last,
                 });
                 tokens = measured;
-                break;
+                continue 'candidate;
             }
             text.truncate(checkpoint);
+        }
+        if lines[anchor].len() > 512
+            && let Some(offset) = literal_offset(lines[anchor], query.trim())
+        {
+            use std::fmt::Write;
+            let line = lines[anchor];
+            let first = chunk.first_line + anchor;
+            for margin in [256_usize, 64, 16, 0] {
+                let from = crate::source::char_boundary(line, offset.saturating_sub(margin));
+                let to = crate::source::char_boundary(line, offset + query.trim().len() + margin);
+                if checkpoint != 0 {
+                    text.push('\n');
+                }
+                writeln!(
+                    &mut text,
+                    "{}:{first}-{first}\n{}",
+                    chunk.path,
+                    &line[from..to]
+                )?;
+                let measured = tokenizer.count(&text);
+                if measured <= budget {
+                    citations.push(Citation {
+                        path: chunk.path,
+                        first_line: first,
+                        last_line: first,
+                    });
+                    tokens = measured;
+                    break;
+                }
+                text.truncate(checkpoint);
+            }
         }
     }
     Ok(ContextPack {

@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use notify::{
-    Event, EventHandler, EventKind, PollWatcher, RecursiveMode, Watcher, event::ModifyKind,
+    Event, EventHandler, EventKind, PollWatcher, RecursiveMode, Watcher,
+    event::{ModifyKind, RemoveKind, RenameMode},
 };
+use serde::Serialize;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -22,9 +24,26 @@ const RECOVERY_INTERVAL: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct WatchService {
-    engine: Arc<Mutex<Engine>>,
+    engine: Mutex<Engine>,
+    status: Arc<Mutex<IndexStatus>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct IndexStatus {
+    pub state: &'static str,
+    pub watcher: &'static str,
+    pub last_success_unix: u64,
+    pub full_scans: u64,
+    pub targeted_batches: u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 impl WatchService {
@@ -32,7 +51,7 @@ impl WatchService {
         let root = engine.root().to_owned();
         let (events, inbox) = mpsc::sync_channel(256);
         let rescan = Arc::new(AtomicBool::new(false));
-        let mut watcher = watch_root(&root, {
+        let (mut watcher, mode) = watch_root(&root, {
             let rescan = Arc::clone(&rescan);
             move |event: notify::Result<Event>| {
                 if event.as_ref().is_ok_and(|event| {
@@ -55,11 +74,18 @@ impl WatchService {
             removed = indexed.removed,
             "initial worktree indexing complete"
         );
-        let engine = Arc::new(Mutex::new(engine));
+        let reader = engine.separate_connection()?;
+        let status = Arc::new(Mutex::new(IndexStatus {
+            state: "ready",
+            watcher: mode,
+            last_success_unix: unix_now(),
+            full_scans: 1,
+            targeted_batches: 0,
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Some(thread::Builder::new().name("repomind-watch".into()).spawn({
             let stop = Arc::clone(&stop);
-            let engine = Arc::clone(&engine);
+            let status = Arc::clone(&status);
             move || {
                 let mut last_scan = Instant::now();
                 while !stop.load(Ordering::Acquire) {
@@ -74,15 +100,25 @@ impl WatchService {
                     }
                     work.full |= rescan.swap(false, Ordering::AcqRel) || last_scan.elapsed() >= RECOVERY_INTERVAL;
                     if work.full || !work.paths.is_empty() {
-                        let Ok(mut engine) = engine.lock() else { break };
+                        if let Ok(mut status) = status.lock() {
+                            status.state = "refreshing";
+                            if work.full { status.full_scans += 1; } else { status.targeted_batches += 1; }
+                        }
                         let result = if work.full {
                             git = GitLayout::read(&root);
                             git.configure(watcher.as_mut(), &root, &mut watches);
                             last_scan = Instant::now();
-                            engine.refresh()
+                            engine.refresh_until(|| stop.load(Ordering::Acquire))
                         } else {
                             engine.refresh_paths(&work.paths)
                         };
+                        if let Ok(mut status) = status.lock() {
+                            status.state = if result.is_ok() { "ready" } else { "degraded" };
+                            if result.is_ok() { status.last_success_unix = unix_now(); }
+                        }
+                        if result.is_err() {
+                            rescan.store(true, Ordering::Release);
+                        }
                         match result {
                             Ok(report) => tracing::debug!(changed = report.changed, removed = report.removed,
                                 full = work.full, "worktree indexing complete"),
@@ -93,7 +129,8 @@ impl WatchService {
             }
         })?);
         Ok(Self {
-            engine,
+            engine: Mutex::new(reader),
+            status,
             stop,
             worker,
         })
@@ -104,17 +141,30 @@ impl WatchService {
             .lock()
             .map_err(|_| anyhow::anyhow!("repository engine unavailable"))
     }
+
+    pub fn status(&self) -> Result<IndexStatus> {
+        self.status
+            .lock()
+            .map(|status| status.clone())
+            .map_err(|_| anyhow::anyhow!("index status unavailable"))
+    }
 }
 
-fn watch_root(root: &Path, handler: impl EventHandler + Clone) -> Result<Box<dyn Watcher + Send>> {
+type WorktreeWatcher = (Box<dyn Watcher + Send>, &'static str);
+
+fn watch_root(root: &Path, handler: impl EventHandler + Clone) -> Result<WorktreeWatcher> {
     let native = notify::recommended_watcher(handler.clone()).and_then(|mut watcher| {
         watcher.watch(root, RecursiveMode::Recursive)?;
         Ok(watcher)
     });
     if let Ok(watcher) = native {
-        return Ok(Box::new(watcher));
+        return Ok((Box::new(watcher), "native"));
     }
     tracing::warn!("native worktree watching unavailable; using polling");
+    Ok((Box::new(poll_root(root, handler)?), "polling"))
+}
+
+fn poll_root(root: &Path, handler: impl EventHandler) -> Result<PollWatcher> {
     let mut watcher = PollWatcher::new(
         handler,
         notify::Config::default().with_poll_interval(POLL_INTERVAL),
@@ -122,7 +172,7 @@ fn watch_root(root: &Path, handler: impl EventHandler + Clone) -> Result<Box<dyn
     watcher
         .watch(root, RecursiveMode::Recursive)
         .context("watch worktree root")?;
-    Ok(Box::new(watcher))
+    Ok(watcher)
 }
 
 impl Drop for WatchService {
@@ -155,6 +205,11 @@ impl Batch {
         if event.paths.is_empty() {
             self.full = true;
         }
+        let paired_file_rename = matches!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+        ) && event.paths.len() == 2
+            && event.paths[1].is_file();
         for path in event.paths {
             if git.metadata_changed(root, &path) {
                 self.full = true;
@@ -180,9 +235,14 @@ impl Batch {
                     event.kind,
                     EventKind::Any
                         | EventKind::Other
-                        | EventKind::Remove(_)
-                        | EventKind::Modify(ModifyKind::Any | ModifyKind::Name(_))
+                        | EventKind::Remove(
+                            RemoveKind::Any | RemoveKind::Folder | RemoveKind::Other
+                        )
+                        | EventKind::Modify(ModifyKind::Any)
                 )
+                || matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
+                    && !paired_file_rename
+                    && !path.is_file()
             {
                 self.full = true;
             } else {
@@ -325,5 +385,87 @@ impl GitLayout {
                         .is_some_and(|extension| extension == "lock")
                 })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paired_file_rename_is_targeted_and_folder_removal_reconciles() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        std::fs::write(root.join("current.rs"), "fn current() {}")?;
+        let mut batch = Batch::default();
+        batch.observe(
+            Ok(
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                    .add_path(root.join("old.rs"))
+                    .add_path(root.join("current.rs")),
+            ),
+            root,
+            &GitLayout::default(),
+        );
+        assert!(!batch.full);
+        assert!(batch.paths.contains("old.rs") && batch.paths.contains("current.rs"));
+        batch.observe(
+            Ok(Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.join("folder"))),
+            root,
+            &GitLayout::default(),
+        );
+        assert!(batch.full);
+        Ok(())
+    }
+
+    #[test]
+    fn polling_reports_new_files_and_rescan_signals_trigger_recovery() -> Result<()> {
+        use notify::event::Flag;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let (sender, receiver) = mpsc::channel();
+        let _watcher = poll_root(root, sender)?;
+        let file = root.join("new.rs");
+        std::fs::write(&file, "fn new_file() {}")?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .context("polling deadline")?;
+            let event = receiver.recv_timeout(remaining)??;
+            if event.paths.contains(&file) {
+                break;
+            }
+        }
+        let mut batch = Batch::default();
+        batch.observe(
+            Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            root,
+            &GitLayout::default(),
+        );
+        assert!(batch.full);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_reconciliation_rolls_back_partial_writes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("a.rs"), "pub fn existing() {}")?;
+        std::fs::write(root.join("b.rs"), "pub fn another() {}")?;
+        let mut engine = Engine::open(&root, Some(&temp.path().join("db.sqlite3")))?;
+        let files = std::cell::Cell::new(0);
+        assert!(
+            engine
+                .refresh_until(|| {
+                    files.set(files.get() + 1);
+                    files.get() > 1
+                })
+                .is_err()
+        );
+        assert!(engine.facts("a.rs")?.is_none());
+        assert_eq!(engine.refresh()?.changed, 2);
+        Ok(())
     }
 }

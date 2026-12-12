@@ -7,6 +7,7 @@ use crate::{Edge, FileFacts, Symbol};
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Language {
     Rust,
+    Go,
     Python,
     JavaScript,
     TypeScript,
@@ -17,6 +18,7 @@ impl Language {
     fn for_path(path: &str) -> Option<Self> {
         Some(match Path::new(path).extension()?.to_str()? {
             "rs" => Self::Rust,
+            "go" => Self::Go,
             "py" | "pyi" => Self::Python,
             "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
             "ts" | "mts" | "cts" => Self::TypeScript,
@@ -28,6 +30,7 @@ impl Language {
     fn parser(self) -> Result<Parser> {
         let grammar = match self {
             Self::Rust => tree_sitter_rust::LANGUAGE,
+            Self::Go => tree_sitter_go::LANGUAGE,
             Self::Python => tree_sitter_python::LANGUAGE,
             Self::JavaScript => tree_sitter_javascript::LANGUAGE,
             Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
@@ -83,11 +86,11 @@ fn collect_symbol(node: Node<'_>, text: &str, facts: &mut FileFacts) {
         | "function_declaration"
         | "generator_function_declaration"
         | "function_signature" => "function",
-        "method_definition" | "method_signature" => "method",
+        "method_definition" | "method_signature" | "method_declaration" => "method",
         "struct_item" => "struct",
         "enum_item" | "enum_declaration" => "enum",
         "trait_item" | "interface_declaration" => "interface",
-        "type_item" | "type_alias_declaration" => "type",
+        "type_item" | "type_alias_declaration" | "type_spec" | "type_alias" => "type",
         "mod_item" | "internal_module" => "module",
         "const_item" | "static_item" => "constant",
         "class_definition" | "class_declaration" | "abstract_class_declaration" => "class",
@@ -126,6 +129,13 @@ fn collect_dependencies(node: Node<'_>, text: &str, language: Language, facts: &
         }
     };
     match (language, node.kind()) {
+        (Language::Go, "import_spec") => {
+            if let Some(target) = field(node, "path", text).and_then(|path| {
+                string_literal(path).or_else(|| path.strip_prefix('\x60')?.strip_suffix('\x60'))
+            }) {
+                add("go_import", target);
+            }
+        }
         (Language::Rust, "use_declaration") => {
             if let Some(target) = field(node, "argument", text) {
                 add("rust_use", target);
@@ -138,7 +148,20 @@ fn collect_dependencies(node: Node<'_>, text: &str, language: Language, facts: &
         }
         (Language::Python, "import_from_statement") => {
             if let Some(target) = field(node, "module_name", text) {
-                add("python_import", target);
+                if target.bytes().all(|byte| byte == b'.') {
+                    for name in node.children_by_field_name("name", &mut node.walk()) {
+                        let name = if name.kind() == "aliased_import" {
+                            field(name, "name", text)
+                        } else {
+                            name.utf8_text(text.as_bytes()).ok()
+                        };
+                        if let Some(name) = name {
+                            add("python_import", &format!("{target}{name}"));
+                        }
+                    }
+                } else {
+                    add("python_import", target);
+                }
             }
         }
         (Language::Python, "import_statement") => {
@@ -192,9 +215,10 @@ fn string_literal(text: &str) -> Option<&str> {
     text.strip_prefix(quote)?.strip_suffix(quote)
 }
 
-pub(crate) fn candidates(path: &str, kind: &str, target: &str) -> Vec<String> {
+pub(crate) fn candidates(root: &Path, path: &str, kind: &str, target: &str) -> Vec<String> {
     let (directory, filename) = path.rsplit_once('/').unwrap_or(("", path));
     match kind {
+        "go_import" => go_candidates(root, path, target),
         "js_import" if target.starts_with("./") || target.starts_with("../") => {
             let Some(base) = normalize(directory, target) else {
                 return Vec::new();
@@ -246,28 +270,106 @@ pub(crate) fn candidates(path: &str, kind: &str, target: &str) -> Vec<String> {
                 .unwrap_or(target)
                 .trim_end_matches(':');
             let target = target.split(" as ").next().unwrap_or(target);
-            let mut base = directory;
-            let parts = if let Some(rest) = target.strip_prefix("crate::") {
-                let mut ancestors = directory.split('/').collect::<Vec<_>>();
-                base = if let Some(index) = ancestors.iter().rposition(|part| *part == "src") {
-                    ancestors.truncate(index + 1);
-                    return rust_paths(&ancestors.join("/"), rest);
-                } else {
-                    ""
-                };
-                rest
-            } else if let Some(rest) = target.strip_prefix("self::") {
-                rest
-            } else if let Some(rest) = target.strip_prefix("super::") {
-                base = directory.rsplit_once('/').map_or("", |(parent, _)| parent);
-                rest
+            let mut module: Vec<_> = directory
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .collect();
+            let crate_depth = if matches!(filename, "lib.rs" | "main.rs") {
+                module.len()
+            } else {
+                module
+                    .iter()
+                    .rposition(|part| *part == "src")
+                    .map_or(0, |index| index + 1)
+            };
+            if !matches!(filename, "lib.rs" | "main.rs" | "mod.rs") {
+                module.push(filename.strip_suffix(".rs").unwrap_or(filename));
+            }
+            let mut parts = target;
+            if let Some(rest) = parts.strip_prefix("crate::") {
+                module.truncate(crate_depth);
+                parts = rest;
+            } else if let Some(rest) = parts.strip_prefix("self::") {
+                parts = rest;
+            } else if parts.starts_with("super::") {
+                while let Some(rest) = parts.strip_prefix("super::") {
+                    if module.len() <= crate_depth {
+                        return Vec::new();
+                    }
+                    module.pop();
+                    parts = rest;
+                }
             } else {
                 return Vec::new();
-            };
-            rust_paths(base, parts)
+            }
+            rust_paths(&module.join("/"), parts)
         }
         _ => Vec::new(),
     }
+}
+
+fn go_candidates(root: &Path, importer: &str, target: &str) -> Vec<String> {
+    use crate::source;
+    let Some(importer) = source::path(root, importer) else {
+        return Vec::new();
+    };
+    for directory in importer
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+    {
+        let marker = directory.join("go.mod");
+        if !source::key(root, &marker)
+            .is_some_and(|key| source::visible(root, &key).unwrap_or(false))
+        {
+            continue;
+        }
+        let Some(module) = source::small_text(&marker) else {
+            continue;
+        };
+        let module = module.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next()? == "module").then(|| words.next()).flatten()
+        });
+        let Some(module) = module else {
+            return Vec::new();
+        };
+        let relative = if target == module {
+            ""
+        } else if let Some(relative) = target
+            .strip_prefix(module)
+            .and_then(|tail| tail.strip_prefix('/'))
+        {
+            relative
+        } else {
+            return Vec::new();
+        };
+        let package = directory.join(relative);
+        if !relative.is_empty()
+            && (relative
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+                || relative.contains(['\\', ':']))
+        {
+            return Vec::new();
+        }
+        if !package
+            .canonicalize()
+            .is_ok_and(|resolved| resolved == package)
+        {
+            return Vec::new();
+        }
+        let mut paths = std::fs::read_dir(package)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| source::key(root, &entry.path()))
+            .filter(|key| key.ends_with(".go") && !key.ends_with("_test.go"))
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        return paths;
+    }
+    Vec::new()
 }
 
 fn rust_paths(base: &str, target: &str) -> Vec<String> {

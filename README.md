@@ -40,6 +40,10 @@ repomind search --repo . --budget 450 "IndexReport"
 repomind inspect --repo . src/lib.rs
 ```
 
+Hybrid search puts exact declarations first for single identifiers. Use `--mode` to choose keyword or semantic search and `--tokenizer` to select a token or byte budget. `--include` and `--exclude` accept repeatable repository-relative SQLite globs such as `'src/*'`. An asterisk can match across directories.
+
+Use `repomind symbols --repo . IndexReport` for exact declarations, `repomind dependents --repo . src/lib.rs` for direct importers, and `repomind impact --repo . src/lib.rs --depth 2` to follow imports. `repomind map --repo . --budget 500` returns a budgeted declaration outline. Pass `--limit` to `inspect` for a page and pass the returned `next_cursor` as JSON to `--cursor` for the next page.
+
 ## Connect a coding agent
 
 Open a terminal at the root of the project you want to index.
@@ -62,15 +66,23 @@ Once connected, try asking the agent to use `repomind_search` to find where a fe
 
 `repomind_remember` and `repomind_recall` save and retrieve notes about sessions, architectural choices, decisions, and errors. Use a session ID for session-specific notes. Omit the ID for architecture, decision, or error notes you want to share within the worktree.
 
+Agents can use `repomind_status` to check indexing, `repomind_symbols` to find definitions, and `repomind_dependents` and `repomind_impact` to follow syntactic imports. Set `structured: true` on `repomind_search` to get citations and the measured budget with the excerpt.
+
+`repomind_memory_search` pages through summaries, `repomind_memory_get` reads a full note, and `repomind_handoff` writes a shared decision note. Note mutations require the explicit `"shared"` scope or a session scope such as `{"session":"session-id"}`. Retention previews a cutoff by default and deletes matching notes only when `apply` is true.
+
 ## What gets indexed
 
-RepoMind indexes UTF-8 files up to 512 KiB. It understands declarations and common local imports in Rust, Python, JavaScript, and TypeScript, including JSX and TSX. Before returning an excerpt, it checks that the file is still eligible and that its contents match the index.
+RepoMind indexes UTF-8 files up to 512 KiB. It understands declarations and common local imports in Rust, Go, Python, JavaScript, and TypeScript, including JSX and TSX. Go module imports resolve to a representative source file in the local package. Before returning an excerpt, RepoMind checks that the file is still eligible and that its contents match the index.
 
 RepoMind follows `.gitignore` and skips common credential files. List any other sensitive paths in `.repomindignore` before indexing. The SQLite database contains source excerpts and saved notes. It lives in your user data directory by default. If you use `--database`, choose a path outside the indexed worktree.
 
 ## Development
 
+The development checkout uses schema version 4. Upgrading rebuilds derived source data and retains saved notes. Restart RepoMind servers after upgrading so each uses the same schema.
+
 The [CI workflow](.github/workflows/ci.yml) checks formatting, runs Clippy, and tests the CLI and MCP transport on Windows, macOS, and Linux. See [development status](DEVELOPMENT_STATUS.md) for completed checks and known limits.
+
+Run `cargo bench --locked --bench indexing` to compare retrieval modes and index updates on the synthetic corpus. Build a release binary and pass its path to `python scripts/bench_runtime.py <binary>` to measure CLI, persistent MCP, and watcher latency locally.
 
 The [contribution guide](CONTRIBUTING.md) has a few places to start, including testing RepoMind on your own project.
 

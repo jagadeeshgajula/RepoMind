@@ -1,3 +1,4 @@
+use crate::engine::FileFacts;
 use anyhow::{Context, Result, ensure};
 use ignore::WalkBuilder;
 use regex::{Regex, RegexSet};
@@ -13,9 +14,11 @@ const MAX_LINE_BYTES: usize = 2_048;
 const MAX_CHUNK_BYTES: usize = 4_096;
 const MAX_CHUNK_LINES: usize = 24;
 
+static GENERIC_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:[a-z0-9_-]*[_-])?(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|client[_-]?secret|secret|password|passwd|auth[_-]?token|access[_-]?token|refresh[_-]?token|token)(?:[_-][a-z0-9_-]+)?\x22?\x27?\s*[:=]\s*\S").expect("valid assignment pattern")
+});
 static SECRET_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
-        r"(?i)\b(?:[a-z0-9_-]*[_-])?(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|client[_-]?secret|secret|password|passwd|auth[_-]?token|access[_-]?token|refresh[_-]?token|token)(?:[_-][a-z0-9_-]+)?\x22?\x27?\s*[:=]\s*\S",
         r"(?i)\b(?:authorization\s*:\s*)?(?:bearer|basic)\s+[a-z0-9+/._=-]{12,}",
         r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
         r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-)?[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{30,})\b",
@@ -23,13 +26,34 @@ static SECRET_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@",
     ]).expect("valid redaction patterns")
 });
+static CODE_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?P<name>\b[A-Za-z_][A-Za-z0-9_]*):\s*(?:&(?:mut\s+)?str|String|bool|usize|u32|u64|i32|i64)\s*[,)}]").expect("valid type annotation pattern")
+});
+static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN [A-Z0-9 ]{0,48}PRIVATE KEY(?:-----|[ \t]*$)")
+        .expect("valid private key header")
+});
+
+fn secret_line(line: &str, typed_source: bool) -> bool {
+    SECRET_LINES.is_match(line)
+        || GENERIC_SECRET.find_iter(line).any(|secret| {
+            !typed_source
+                || !CODE_TYPE
+                    .captures_at(line, secret.start())
+                    .is_some_and(|annotation| {
+                        annotation
+                            .name("name")
+                            .is_some_and(|name| name.start() == secret.start())
+                    })
+        })
+}
 static MULTILINE_SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:[a-z0-9_-]*[_-])?(?:api[_-]?key|private[_-]?key|client[_-]?secret|secret|password|auth[_-]?token|access[_-]?token|refresh[_-]?token|token)["']?\s*[:=]\s*(?:"""|'''|\x60[^\x60]*$|[>|][+\-]?\s*$)"#)
         .expect("valid multiline redaction pattern")
 });
 
 pub(crate) fn blocked_name(name: &str) -> bool {
-    let carries_secret = SECRET_LINES.is_match(name);
+    let carries_secret = secret_line(name, false);
     let name = name.to_ascii_lowercase();
     matches!(
         name.as_str(),
@@ -102,7 +126,7 @@ fn redirects(metadata: &fs::Metadata) -> bool {
 
 pub(crate) fn small_text(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.is_symlink() || meta.len() > 8_192 {
+    if !meta.is_file() || redirects(&meta) || meta.len() > 8_192 {
         return None;
     }
     let mut text = String::new();
@@ -252,13 +276,22 @@ fn absent_at<T>(result: io::Result<T>) -> Result<Option<T>> {
 }
 
 pub(crate) fn has_multiline_secret(text: &str) -> bool {
-    text.contains("-----BEGIN ") || text.lines().any(|line| MULTILINE_SECRET.is_match(line))
+    text.lines()
+        .any(|line| PRIVATE_KEY.is_match(line) || MULTILINE_SECRET.is_match(line))
 }
 
 pub(crate) fn redact(text: &str) -> String {
+    redact_lines(text, false)
+}
+
+pub(crate) fn redact_source(path: &str, text: &str) -> String {
+    redact_lines(text, path.ends_with(".rs"))
+}
+
+fn redact_lines(text: &str, typed_source: bool) -> String {
     let mut sanitized = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
-        if SECRET_LINES.is_match(line) {
+        if secret_line(line, typed_source) {
             sanitized.push_str("[REDACTED]");
             if line.ends_with('\n') {
                 sanitized.push('\n');
@@ -270,19 +303,43 @@ pub(crate) fn redact(text: &str) -> String {
     sanitized
 }
 
-pub(crate) fn chunks(text: &str) -> Vec<(usize, usize, String)> {
+pub(crate) fn chunks(text: &str, facts: &FileFacts) -> Vec<(usize, usize, String)> {
     let mut chunks = Vec::new();
+    let mut boundaries = std::collections::BTreeSet::new();
+    let mut covered_through = 0;
+    let mut symbols: Vec<_> = facts.symbols.iter().collect();
+    symbols.sort_unstable_by_key(|symbol| (symbol.first_line, std::cmp::Reverse(symbol.last_line)));
+    for symbol in symbols {
+        if symbol.first_line > covered_through {
+            boundaries.insert(symbol.first_line);
+            boundaries.insert(symbol.last_line + 1);
+            covered_through = symbol.last_line;
+        }
+    }
     let mut body = String::new();
     let mut first = 1;
     let mut last = 0;
     for (index, line) in text.lines().enumerate() {
         let line_number = index + 1;
-        let line = &line[..char_boundary(line, MAX_LINE_BYTES)];
         if !body.is_empty()
             && (body.len() + line.len() + 1 > MAX_CHUNK_BYTES
-                || line_number - first >= MAX_CHUNK_LINES)
+                || line_number - first >= MAX_CHUNK_LINES
+                || boundaries.contains(&line_number))
         {
             chunks.push((first, last, std::mem::take(&mut body)));
+        }
+        if line.len() > MAX_LINE_BYTES {
+            let mut remaining = line;
+            while remaining.len() > MAX_LINE_BYTES {
+                let end = char_boundary(remaining, MAX_LINE_BYTES);
+                chunks.push((line_number, line_number, remaining[..end].to_owned() + "\n"));
+                // Overlap retains a complete searchable spelling at fragment boundaries.
+                remaining = &remaining[char_boundary(remaining, end - 256)..];
+            }
+            chunks.push((line_number, line_number, remaining.to_owned() + "\n"));
+            continue;
+        }
+        if body.is_empty() {
             first = line_number;
         }
         body.push_str(line);
@@ -312,6 +369,15 @@ pub(crate) fn valid_memory(title: &str, body: &str, session: Option<&str>) -> Re
         !body.trim().is_empty() && body.len() <= 16_384,
         "body must contain 1 to 16384 bytes"
     );
+    valid_session(session)?;
+    ensure!(
+        !has_multiline_secret(title) && !has_multiline_secret(body),
+        "memory contains a sensitive multiline block"
+    );
+    Ok(())
+}
+
+pub(crate) fn valid_session(session: Option<&str>) -> Result<()> {
     if let Some(session) = session {
         ensure!(
             !session.is_empty()
@@ -319,13 +385,9 @@ pub(crate) fn valid_memory(title: &str, body: &str, session: Option<&str>) -> Re
                 && session
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-                && !SECRET_LINES.is_match(session),
+                && !secret_line(session, false),
             "invalid session identifier"
         );
     }
-    ensure!(
-        !has_multiline_secret(title) && !has_multiline_secret(body),
-        "memory contains a sensitive multiline block"
-    );
     Ok(())
 }

@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use repomind::{
     Engine,
-    context::{SearchMode, Tokenizer},
+    context::{SearchMode, SearchScope, Tokenizer},
     mcp,
     watch::WatchService,
 };
@@ -61,6 +61,14 @@ enum Command {
         repo: Repo,
         #[arg(long, default_value_t = 2_000)]
         budget: usize,
+        #[arg(long, value_enum, default_value = "hybrid")]
+        mode: SearchMode,
+        #[arg(long, value_enum, default_value = "o200k")]
+        tokenizer: Tokenizer,
+        #[arg(long)]
+        include: Vec<String>,
+        #[arg(long)]
+        exclude: Vec<String>,
         query: String,
     },
     /// Print symbols and dependency edges for a repository-relative file.
@@ -68,6 +76,48 @@ enum Command {
         #[command(flatten)]
         repo: Repo,
         path: String,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Find exact declarations by name.
+    Symbols {
+        #[command(flatten)]
+        repo: Repo,
+        name: String,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Find files that directly import a repository path.
+    Dependents {
+        #[command(flatten)]
+        repo: Repo,
+        path: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Follow imports up to a specified depth.
+    Impact {
+        #[command(flatten)]
+        repo: Repo,
+        #[arg(required = true)]
+        paths: Vec<String>,
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Return a budgeted declaration map.
+    Map {
+        #[command(flatten)]
+        repo: Repo,
+        #[arg(long, default_value_t = 2000)]
+        budget: usize,
+        #[arg(long, value_enum, default_value = "o200k")]
+        tokenizer: Tokenizer,
+        #[arg(long)]
+        prefix: Option<String>,
     },
 }
 
@@ -98,26 +148,75 @@ fn main() -> Result<()> {
         Command::Search {
             repo,
             budget,
+            mode,
+            tokenizer,
+            include,
+            exclude,
             query,
         } => {
             let mut engine = repo.open()?;
             engine.refresh()?;
             println!(
                 "{}",
-                serde_json::to_string(&engine.search(
+                serde_json::to_string(&engine.search_scoped(
                     &query,
-                    SearchMode::Hybrid,
+                    mode,
                     budget,
-                    Tokenizer::O200k
+                    tokenizer,
+                    &SearchScope { include, exclude },
                 )?)?
             );
             Ok(())
         }
-        Command::Inspect { repo, path } => {
+        Command::Inspect {
+            repo,
+            path,
+            limit,
+            cursor,
+        } => {
+            let mut engine = repo.open()?;
+            let facts = engine.inspect_current(&path)?;
+            if limit.is_some() || cursor.is_some() {
+                let cursor = cursor.as_deref().map(serde_json::from_str).transpose()?;
+                print_json(&engine.facts_page(&path, cursor.as_ref(), limit.unwrap_or(100))?)
+            } else {
+                print_json(&facts)
+            }
+        }
+        Command::Symbols { repo, name, limit } => {
             let mut engine = repo.open()?;
             engine.refresh()?;
-            println!("{}", serde_json::to_string(&engine.facts(&path)?)?);
-            Ok(())
+            print_json(&engine.symbols(&name, limit)?)
+        }
+        Command::Dependents { repo, path, limit } => {
+            let mut engine = repo.open()?;
+            engine.refresh()?;
+            print_json(&engine.dependents(&path, limit)?)
+        }
+        Command::Impact {
+            repo,
+            paths,
+            depth,
+            limit,
+        } => {
+            let mut engine = repo.open()?;
+            engine.refresh()?;
+            print_json(&engine.impact(&paths, depth, limit)?)
+        }
+        Command::Map {
+            repo,
+            budget,
+            tokenizer,
+            prefix,
+        } => {
+            let mut engine = repo.open()?;
+            engine.refresh()?;
+            print_json(&engine.repository_map(budget, tokenizer, prefix.as_deref())?)
         }
     }
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string(value)?);
+    Ok(())
 }

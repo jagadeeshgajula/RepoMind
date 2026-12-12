@@ -180,8 +180,11 @@ fn stdio_engine_round_trip() -> Result<()> {
         json!({"jsonrpc":"2.0","method":"tools/list","id":2}),
         json!({"jsonrpc":"2.0","method":"tools/call","id":3,"params":{"name":"repomind_search","arguments":{"query":"fixture","budget":100}}}),
         json!({"jsonrpc":"2.0","method":"tools/call","id":4,"params":{"name":"repomind_remember","arguments":{"kind":"decision","title":"Test note","body":"Stored decision"}}}),
-        json!({"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"repomind_recall","arguments":{"kind":"decision"}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":5,"params":{"name":"repomind_memory_search","arguments":{"kind":"decision","query":"Stored decision"}}}),
         json!({"jsonrpc":"2.0","method":"tools/call","id":6,"params":{"name":"repomind_search","arguments":{"query":"fixture","budget":0}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":7,"params":{"name":"repomind_search","arguments":{"query":"fixture","mode":"keyword","tokenizer":"utf8_bytes","scope":{"include":["source.rs"]},"structured":true}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":8,"params":{"_meta":modern,"name":"repomind_symbols","arguments":{"name":"fixture"}}}),
+        json!({"jsonrpc":"2.0","method":"tools/call","id":9,"params":{"name":"repomind_map","arguments":{"budget":100}}}),
     ];
     for message in messages {
         writeln!(input, "{message}")?;
@@ -198,7 +201,7 @@ fn stdio_engine_round_trip() -> Result<()> {
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<serde_json::Result<Vec<_>>>()?;
-    assert_eq!(replies.len(), 10);
+    assert_eq!(replies.len(), 13);
     assert_eq!(
         replies[0]["result"]["supportedVersions"],
         json!(["2026-07-28"])
@@ -208,7 +211,13 @@ fn stdio_engine_round_trip() -> Result<()> {
         "repomind"
     );
     assert_eq!(replies[1]["result"]["resultType"], "complete");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert!(
+        replies[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "repomind_memory_search")
+    );
     assert!(
         replies[2]["result"]["content"][0]["text"]
             .as_str()
@@ -218,7 +227,13 @@ fn stdio_engine_round_trip() -> Result<()> {
     assert_eq!(replies[3]["error"]["code"], -32022);
     let replies = &replies[4..];
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert!(
+        replies[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "repomind_memory_search")
+    );
     assert!(
         replies[2]["result"]["content"][0]["text"]
             .as_str()
@@ -232,5 +247,15 @@ fn stdio_engine_round_trip() -> Result<()> {
             .contains("Stored decision")
     );
     assert_eq!(replies[5]["result"]["isError"], true);
+    let result = |offset: usize| -> Result<Value> {
+        let text = replies[offset]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        Ok(serde_json::from_str(text)?)
+    };
+    assert_eq!(result(6)?["citations"][0]["path"], "source.rs");
+    assert_eq!(result(6)?["tokenizer"], "utf8_bytes");
+    assert_eq!(result(7)?[0]["symbol"]["name"], "fixture");
+    assert!(result(8)?["tokens"].as_u64().unwrap() <= 100);
     Ok(())
 }

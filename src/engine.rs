@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use directories::ProjectDirs;
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -8,12 +8,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{context, source, store, syntax};
+use crate::{
+    context, graph,
+    memory::{self, MemoryPage, MemoryQuery, MemoryScope},
+    source, store, syntax,
+};
 
 pub struct Engine {
     root: PathBuf,
     identity: String,
     conn: Connection,
+    database: PathBuf,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -28,6 +33,27 @@ pub struct IndexReport {
 pub struct FileFacts {
     pub symbols: Vec<Symbol>,
     pub dependencies: Vec<Edge>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactsCursor {
+    version: String,
+    symbols: usize,
+    dependencies: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FactsPage {
+    pub facts: FileFacts,
+    pub truncated: bool,
+    pub next_cursor: Option<FactsCursor>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SymbolMatch {
+    pub path: String,
+    pub symbol: Symbol,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,6 +170,7 @@ impl Engine {
             root,
             identity,
             conn,
+            database,
         })
     }
 
@@ -152,20 +179,58 @@ impl Engine {
     }
 
     pub fn refresh(&mut self) -> Result<IndexReport> {
+        self.refresh_until(|| false)
+    }
+
+    pub(crate) fn refresh_until(&mut self, cancelled: impl Fn() -> bool) -> Result<IndexReport> {
         self.check_root()?;
         let tx = store::begin(&mut self.conn)?;
         let mut previous: BTreeSet<_> = store::file_paths(&tx)?.into_iter().collect();
         let mut report = IndexReport::default();
         let mut parsers = syntax::Parsers::default();
         for key in source::keys(&self.root)? {
+            ensure!(!cancelled(), "index refresh cancelled");
             previous.remove(&key);
             update(&self.root, &tx, &key, &mut parsers, &mut report)?;
         }
         for key in previous {
+            ensure!(!cancelled(), "index refresh cancelled");
             report.removed += store::remove(&tx, &key)?;
         }
+        ensure!(!cancelled(), "index refresh cancelled");
         tx.commit()?;
         Ok(report)
+    }
+
+    pub(crate) fn separate_connection(&self) -> Result<Self> {
+        let reader = Self::open(&self.root, Some(&self.database))?;
+        ensure!(
+            reader.identity == self.identity,
+            "worktree directory was replaced"
+        );
+        reader
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(250))?;
+        Ok(reader)
+    }
+
+    /// Refresh only the requested file and its potential import targets.
+    pub fn inspect_current(&mut self, path: &str) -> Result<Option<FileFacts>> {
+        ensure!(
+            source::path(&self.root, path).is_some(),
+            "invalid repository path"
+        );
+        self.refresh_paths(&BTreeSet::from([path.to_owned()]))?;
+        let facts = store::facts(&self.conn, path)?;
+        let candidates = facts
+            .dependencies
+            .iter()
+            .flat_map(|edge| syntax::candidates(&self.root, path, &edge.kind, &edge.target))
+            .collect::<BTreeSet<_>>();
+        if !candidates.is_empty() {
+            self.refresh_paths(&candidates)?;
+        }
+        self.facts(path)
     }
 
     pub(crate) fn refresh_paths(&mut self, paths: &BTreeSet<String>) -> Result<IndexReport> {
@@ -191,10 +256,28 @@ impl Engine {
         budget: usize,
         tokenizer: context::Tokenizer,
     ) -> Result<context::ContextPack> {
+        self.search_scoped(
+            query,
+            mode,
+            budget,
+            tokenizer,
+            &context::SearchScope::default(),
+        )
+    }
+
+    pub fn search_scoped(
+        &self,
+        query: &str,
+        mode: context::SearchMode,
+        budget: usize,
+        tokenizer: context::Tokenizer,
+        scope: &context::SearchScope,
+    ) -> Result<context::ContextPack> {
         self.check_root()?;
         context::validate_budget(budget)?;
         let snapshot = self.conn.unchecked_transaction()?;
-        let ranked = context::retrieve(&snapshot, query, mode)?;
+        store::check_format(&snapshot)?;
+        let ranked = context::retrieve(&snapshot, query, mode, scope)?;
         let mut verified = HashMap::new();
         let mut chunks = Vec::new();
         for chunk in ranked {
@@ -217,20 +300,186 @@ impl Engine {
     pub fn facts(&self, path: &str) -> Result<Option<FileFacts>> {
         self.check_root()?;
         let snapshot = self.conn.unchecked_transaction()?;
+        store::check_format(&snapshot)?;
         if !is_fresh(&self.root, &snapshot, path)? {
             return Ok(None);
         }
         let mut facts = store::facts(&snapshot, path)?;
-        for edge in &mut facts.dependencies {
-            for candidate in syntax::candidates(path, &edge.kind, &edge.target) {
-                if is_fresh(&self.root, &snapshot, &candidate)? {
-                    edge.resolved_path = Some(candidate);
+        self.resolve_edges(&snapshot, path, &mut facts.dependencies)?;
+        snapshot.commit()?;
+        Ok(Some(facts))
+    }
+
+    fn resolve_edges(&self, snapshot: &Connection, path: &str, edges: &mut [Edge]) -> Result<()> {
+        let mut verified = HashMap::new();
+        for edge in edges {
+            edge.resolved_path = graph::resolve(
+                &self.root,
+                snapshot,
+                &syntax::candidates(&self.root, path, &edge.kind, &edge.target),
+                &mut verified,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn facts_page(
+        &self,
+        path: &str,
+        cursor: Option<&FactsCursor>,
+        limit: usize,
+    ) -> Result<Option<FactsPage>> {
+        self.check_root()?;
+        ensure!((1..=100).contains(&limit), "facts limit must be 1 to 100");
+        let snapshot = self.conn.unchecked_transaction()?;
+        store::check_format(&snapshot)?;
+        if !is_fresh(&self.root, &snapshot, path)? {
+            ensure!(cursor.is_none(), "file changed; restart facts pagination");
+            return Ok(None);
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(path.as_bytes());
+        hash.update(&store::hash(&snapshot, path)?.context("missing file fingerprint")?);
+        let version = hash.finalize().to_hex().to_string();
+        ensure!(
+            cursor.is_none_or(|cursor| cursor.version == version
+                && cursor.symbols <= 524_288
+                && cursor.dependencies <= 524_288),
+            "invalid cursor or file changed; restart facts pagination"
+        );
+        let symbol_offset = cursor.map_or(0, |cursor| cursor.symbols);
+        let edge_offset = cursor.map_or(0, |cursor| cursor.dependencies);
+        let mut facts = store::facts_slice(
+            &snapshot,
+            path,
+            symbol_offset,
+            edge_offset,
+            limit as i64 + 1,
+        )?;
+        let truncated = facts.symbols.len() > limit || facts.dependencies.len() > limit;
+        facts.symbols.truncate(limit);
+        facts.dependencies.truncate(limit);
+        self.resolve_edges(&snapshot, path, &mut facts.dependencies)?;
+        let next_cursor = truncated.then(|| FactsCursor {
+            version,
+            symbols: symbol_offset + facts.symbols.len(),
+            dependencies: edge_offset + facts.dependencies.len(),
+        });
+        snapshot.commit()?;
+        Ok(Some(FactsPage {
+            facts,
+            truncated,
+            next_cursor,
+        }))
+    }
+
+    pub fn symbols(&self, name: &str, limit: usize) -> Result<Vec<SymbolMatch>> {
+        self.check_root()?;
+        ensure!(
+            !name.is_empty() && name.len() <= 256,
+            "symbol name must contain 1 to 256 bytes"
+        );
+        ensure!((1..=100).contains(&limit), "symbol limit must be 1 to 100");
+        let snapshot = self.conn.unchecked_transaction()?;
+        store::check_format(&snapshot)?;
+        let mut matches = Vec::new();
+        let mut verified = HashMap::new();
+        let mut statement = snapshot.prepare_cached(
+            "SELECT path, name, kind, first_line, last_line FROM symbols
+             WHERE name=?1 ORDER BY path, first_line, last_line, kind, rowid",
+        )?;
+        let mut rows = statement.query([name])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            if graph::fresh(&self.root, &snapshot, &path, &mut verified)? {
+                matches.push(SymbolMatch {
+                    path,
+                    symbol: Symbol {
+                        name: row.get(1)?,
+                        kind: row.get(2)?,
+                        first_line: row.get(3)?,
+                        last_line: row.get(4)?,
+                    },
+                });
+                if matches.len() == limit {
                     break;
                 }
             }
         }
+        Ok(matches)
+    }
+
+    pub fn repository_map(
+        &self,
+        budget: usize,
+        tokenizer: context::Tokenizer,
+        prefix: Option<&str>,
+    ) -> Result<context::ContextPack> {
+        self.check_root()?;
+        context::validate_budget(budget)?;
+        ensure!(
+            prefix.is_none_or(
+                |prefix| prefix.len() <= 4096 && source::path(&self.root, prefix).is_some()
+            ),
+            "invalid repository prefix"
+        );
+        let snapshot = self.conn.unchecked_transaction()?;
+        store::check_format(&snapshot)?;
+        let mut statement = snapshot.prepare_cached(
+            "SELECT path, name, kind, first_line, last_line FROM symbols
+             WHERE (?1 IS NULL OR path=?1 OR substr(path,1,length(?1)+1)=?1||'/')
+             ORDER BY path, first_line, name, kind, rowid",
+        )?;
+        let mut rows = statement.query(params![prefix])?;
+        let mut pack = context::ContextPack {
+            text: String::new(),
+            tokens: 0,
+            budget,
+            tokenizer,
+            citations: Vec::new(),
+        };
+        let mut verified = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            if !graph::fresh(&self.root, &snapshot, &path, &mut verified)? {
+                continue;
+            }
+            let name: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            let first_line = row.get(3)?;
+            let last_line = row.get(4)?;
+            use std::fmt::Write;
+            let checkpoint = pack.text.len();
+            writeln!(
+                &mut pack.text,
+                "{path}:{first_line}-{last_line} {kind} {name}"
+            )?;
+            let tokens = tokenizer.count(&pack.text);
+            if tokens > budget {
+                pack.text.truncate(checkpoint);
+                break;
+            }
+            pack.tokens = tokens;
+            pack.citations.push(context::Citation {
+                path,
+                first_line,
+                last_line,
+            });
+        }
+        Ok(pack)
+    }
+
+    pub fn impact(&self, paths: &[String], depth: usize, limit: usize) -> Result<graph::Impact> {
+        self.check_root()?;
+        let snapshot = self.conn.unchecked_transaction()?;
+        store::check_format(&snapshot)?;
+        let impact = graph::impact(&self.root, &snapshot, paths, depth, limit)?;
         snapshot.commit()?;
-        Ok(Some(facts))
+        Ok(impact)
+    }
+
+    pub fn dependents(&self, path: &str, limit: usize) -> Result<graph::Impact> {
+        self.impact(&[path.to_owned()], 1, limit)
     }
 
     pub fn remember(
@@ -269,11 +518,63 @@ impl Engine {
         store::recall(&self.conn, kind, session, limit)
     }
 
+    pub fn memory_page(&self, query: &MemoryQuery) -> Result<MemoryPage> {
+        self.check_root()?;
+        memory::page(&self.conn, query)
+    }
+
+    pub fn memory_get(&self, id: i64, session: Option<&str>) -> Result<Option<Memory>> {
+        self.check_root()?;
+        memory::get(&self.conn, id, session)
+    }
+
+    pub fn memory_forget(&mut self, id: i64, scope: &MemoryScope) -> Result<bool> {
+        self.check_root()?;
+        let tx = store::begin(&mut self.conn)?;
+        let changed = memory::forget(&tx, id, scope)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn memory_supersede(
+        &mut self,
+        id: i64,
+        replacement: i64,
+        scope: &MemoryScope,
+    ) -> Result<bool> {
+        self.check_root()?;
+        let tx = store::begin(&mut self.conn)?;
+        let changed = memory::supersede(&tx, id, replacement, scope)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn memory_retention(
+        &mut self,
+        scope: &MemoryScope,
+        before: i64,
+        apply: bool,
+    ) -> Result<usize> {
+        self.check_root()?;
+        if !apply {
+            return memory::retention(&self.conn, scope, before, false);
+        }
+        let tx = store::begin(&mut self.conn)?;
+        let changed = memory::retention(&tx, scope, before, true)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn handoff(&mut self, title: &str, body: &str) -> Result<i64> {
+        self.remember(MemoryKind::Decision, None, title, body)
+    }
+
     fn check_root(&self) -> Result<()> {
         ensure!(
             worktree_identity(&self.root)? == self.identity,
             "worktree directory was replaced"
         );
+        store::check_format(&self.conn)?;
         Ok(())
     }
 }
@@ -318,7 +619,7 @@ fn file_identity(path: &Path, metadata: &fs::Metadata) -> Result<String> {
     ))
 }
 
-fn is_fresh(root: &Path, conn: &Connection, key: &str) -> Result<bool> {
+pub(crate) fn is_fresh(root: &Path, conn: &Connection, key: &str) -> Result<bool> {
     let Some(stored) = store::hash(conn, key)? else {
         return Ok(false);
     };
@@ -349,9 +650,15 @@ fn update(
         report.removed += store::remove(tx, key)?;
         return Ok(());
     }
-    let text = source::redact(&text);
+    let text = source::redact_source(key, &text);
     let facts = parsers.extract(key, &text)?;
-    store::replace(tx, key, hash.as_bytes(), &source::chunks(&text), &facts)?;
+    store::replace(
+        tx,
+        key,
+        hash.as_bytes(),
+        &source::chunks(&text, &facts),
+        &facts,
+    )?;
     report.changed += 1;
     Ok(())
 }
